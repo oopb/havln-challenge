@@ -297,63 +297,231 @@ class Geometry:
                     check_mode='fast_live_depth_body_sweep',
                     diagnostic_tool='inspect_geometry' if state != 'EXECUTABLE' else None)
 
-    def forward_body_risk(self, *, next_step_only=False):
-        """Find coherent upper-body Depth evidence across the forward footprint.
+    def occluded_side(self):
+        """Find a near flank whose inward edge opens onto a much farther surface."""
+        if self.pitch_deg != 0:
+            return None
+        cam = self.camera
+        near = (self.obstacles & (self.height > cam.max_step_height + 0.03)
+                & (self.z > 0) & (self.z <= 2 * cam.forward_step + cam.robot_radius)
+                & (np.abs(self.x) > cam.robot_radius) & (np.abs(self.x) <= 2 * cam.robot_radius))
+        if not near.any():
+            return None
+        jump = np.diff(self.z, axis=1)
+        left = near[:, :-1] & (self.x[:, :-1] < 0) & (jump >= 2 * cam.forward_step)
+        right = near[:, 1:] & (self.x[:, 1:] > 0) & (jump <= -2 * cam.forward_step)
+        min_rows = max(3, int(cam.height * 0.05))
+        sides = []
+        for side, mask in (("left", left), ("right", right)):
+            rows = mask.any(axis=1)
+            if len(rows) >= min_rows and np.any(np.convolve(
+                    rows.astype(int), np.ones(min_rows, dtype=int), mode="valid") == min_rows):
+                sides.append(side)
+        return "both" if len(sides) == 2 else next(iter(sides), None)
 
-        The advisory includes a short lookahead and lateral margin. The
-        next-step check uses the physical footprint swept by one nominal
-        action. Both require support across multiple pixel rows and columns.
-        Missing evidence leaves near-field visibility and floor support open.
+    def unresolved_tight_side(self, risk, low_view):
+        """Check missing rays on the tight side at the patch and at the step endpoint."""
+        if not risk or risk.get("next_step_prediction") != "tight_clearance":
+            return None
+        cam = self.camera
+        clipped_base = self.near_surface_at_lower_edge()
+        for patch in risk["affected_regions"]:
+            # The gap alone is traversable. Require another view only if
+            # missing rays on this side also intersect the actual body sweep.
+            if patch["swept_clearance_m"] > min(0.04, 0.4 * cam.robot_radius) and not clipped_base:
+                continue
+            near = patch["nearest_forward_m"]
+            region = patch["region"]
+            if self._missing_at_range(region, near, low_view):
+                return region
+            # A low ray that sees past the near edge may still end inside the
+            # rest of the step. Check the destination cross-section as well.
+            if near < cam.forward_step and self._missing_at_range(region, cam.forward_step, low_view):
+                return region
+        return None
+
+    def unresolved_step_region(self, low_view):
+        """After a stall, check where the next step would place the body."""
+        for region in ("center", "left_edge", "right_edge"):
+            if self._missing_at_range(region, self.camera.forward_step, low_view):
+                return region
+        return None
+
+    def _missing_at_range(self, region, z, low_view):
+        cam = self.camera
+        rows, cols = np.nonzero(~self.valid & (self.ray_forward > 0))
+        depth = (z - cam.camera_z) / self.ray_forward[rows, cols]
+        dx = depth * self.ray_x[rows, cols]
+        dy = depth * self.ray_height[rows, cols]
+        x = cam.camera_x + dx
+        height = cam.camera_height + dy
+        core = cam.robot_radius * 0.25
+        zone = {"left_edge": x < -core, "center": np.abs(x) <= core, "right_edge": x > core}[region]
+        missing = ((depth > 0) & zone & (height > cam.max_step_height + 0.03)
+                   & (height < cam.robot_height)
+                   & (np.hypot(x, max(0.0, z - cam.forward_step)) <= cam.robot_radius)
+                   & (np.hypot(x, z) >= cam.robot_radius))
+        if low_view is not None and self.pitch_deg == 0 and missing.any():
+            # Same optical center and yaw. A low-view ray must measure
+            # beyond this particular point to clear the missing level ray.
+            pitch, low_depth = low_view
+            cs, sn = math.cos(math.radians(pitch)), math.sin(math.radians(pitch))
+            indices = np.flatnonzero(missing)
+            dz = z - cam.camera_z
+            axial = dz * cs + dy[indices] * sn
+            front = axial > 0
+            indices, axial = indices[front], axial[front]
+            u = np.rint((cam.width - 1) / 2 + self.fx * dx[indices] / axial).astype(int)
+            v = np.rint((cam.height - 1) / 2 - self.fx * (dy[indices] * cs - dz * sn) / axial).astype(int)
+            inside = (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
+            cleared = low_depth[v[inside], u[inside]] > axial[inside]
+            missing[indices[inside][cleared]] = False
+        return (np.count_nonzero(missing) >= max(3, int(cam.width * cam.height * 0.0001))
+                and np.unique(rows[missing]).size >= 2 and np.unique(cols[missing]).size >= 2)
+
+    def near_surface_at_lower_edge(self):
+        """A nearby surface cut off by the level image may hide its base."""
+        if self.pitch_deg != 0:
+            return False
+        cam = self.camera
+        bottom = slice(-max(2, cam.height // 32), None)
+        mask = (self.obstacles[bottom] & (self.height[bottom] > cam.max_step_height + 0.03)
+                & (np.abs(self.x[bottom]) <= cam.robot_radius) & (self.z[bottom] > 0)
+                & (self.z[bottom] <= 3 * cam.forward_step + cam.robot_radius))
+        # Require adjacent columns at the image edge and in the band above it.
+        columns = mask[-1] & (np.count_nonzero(mask, axis=0) >= max(2, mask.shape[0] // 2))
+        width = max(2, cam.width // 64)
+        return bool(columns.size >= width and np.any(
+            np.convolve(columns.astype(int), np.ones(width, dtype=int), mode="valid") == width))
+
+    def low_view_covers_step(self):
+        """Do measured rays reach below the level view across the next footprint?"""
+        cam = self.camera
+        if self.pitch_deg >= 0 or cam.forward_step <= cam.camera_z:
+            return False
+        depth = np.divide(cam.forward_step - cam.camera_z, self.ray_forward,
+                          out=np.zeros_like(self.ray_forward),
+                          where=self.ray_forward > 0)
+        # Intersect rays with the vertical plane through the next body center.
+        # Exclude rays below climbable terrain and above the level frame's bottom.
+        x = cam.camera_x + depth * self.ray_x
+        h = cam.camera_height + depth * self.ray_height
+        level_bottom = cam.camera_height - (cam.forward_step - cam.camera_z) * cam.height / (2 * self.fx)
+        band = (depth > 0) & (h > cam.max_step_height + 0.03) & (h < level_bottom)
+        reached = self.valid & (self.depth >= depth)
+        for lo, hi in ((-cam.robot_radius, 0), (0, cam.robot_radius)):
+            side = band & (x >= lo) & (x < hi)
+            count = np.count_nonzero(side)
+            if count < 2 or 2 * np.count_nonzero(reached & side) < count:
+                return False
+        return True
+
+    def forward_body_risk(self, *, next_step_only=False, below_level_only=False):
+        """Predict contact or a close pass during the next straight action.
+
+        Project measured obstacles into the horizontal sweep of the robot's
+        circular footprint. Return the strongest spatially supported result.
+        An absent prediction does not certify blind areas or future motion.
         """
         cam = self.camera
-        # 0.02 m of advisory space, not an enlarged physics collision shape.
-        radius = cam.robot_radius + min(0.02, 0.20 * cam.robot_radius)
-        lookahead = cam.forward_step + cam.robot_radius + min(
-            0.20, 0.80 * cam.forward_step)
-        mask = (
-            self.obstacles
-            & (self.height > cam.max_step_height + 0.03)
-            & (np.abs(self.x) <= radius)
-            & (self.z > cam.robot_radius * 0.8)
-            & (self.z <= lookahead)
-        )
-        if next_step_only:
-            radius = cam.robot_radius
-            contact = self.z - np.sqrt(np.maximum(0.0, radius**2 - self.x**2))
-            mask &= (np.abs(self.x) <= radius) & (contact < cam.forward_step)
-        # Conservative, resolution-scaled 2-D spatial support.
+        radius = cam.robot_radius
+        step = cam.forward_step
+        # Small allowances for grazing contact. The wider band is advisory
+        # so narrow passages remain traversable after a fresh observation.
+        contact_radius = radius + min(0.01, 0.10 * radius)
+        contact_travel = step + min(0.02, 0.08 * step)
+        caution_gap = min(0.08, 0.80 * radius)
+        advisory_radius = radius + min(0.02, 0.20 * radius)
+        lookahead = step + radius + min(0.20, 0.80 * step)
+        lateral = np.abs(self.x)
+        measured = (self.obstacles & (self.height > cam.max_step_height + 0.03)
+                    & (self.z > 0) & (lateral <= radius + caution_gap)
+                    & (self.z <= max(lookahead, contact_travel + contact_radius,
+                                    step + radius + caution_gap)))
+        if below_level_only:
+            # Only retain points a fresh level frame cannot see. Visible people
+            # and obstacles are always evaluated from the current sensor frame.
+            level_bottom = cam.camera_height - (self.z - cam.camera_z) * cam.height / (2 * self.fx)
+            measured &= self.height < level_bottom
+        if not measured.any():
+            return None
+        rows, columns = np.nonzero(measured)
+        x, z = self.x[measured], self.z[measured]
+        # Distance to the straight segment traveled by the body center,
+        # minus the body radius. Beyond the endpoint the cap is rounded.
+        clearance = np.hypot(x, np.maximum(0.0, z - step)) - radius
+        contact = np.hypot(x, np.maximum(0.0, z - contact_travel)) <= contact_radius
+        levels = [("likely_contact", contact)]
+        if not next_step_only:
+            levels.extend((
+                ("sparse_overlap", (clearance <= 0) & (np.hypot(x, z) >= radius)),
+                ("margin_only", contact),
+                ("tight_clearance", clearance <= caution_gap),
+                (None, (np.abs(x) <= advisory_radius) & (z <= lookahead)
+                 & (z > radius * 0.8)),
+            ))
         min_points = max(6, int(cam.width * cam.height * 0.0003))
         min_rows = max(2, int(cam.height * 0.035))
         min_columns = max(2, int(cam.width * 0.012))
-        core = cam.robot_radius * 0.25
-        candidates = []
-        for region, region_mask in (
-            ("left_edge", mask & (self.x < -core)),
-            ("center", mask & (np.abs(self.x) <= core)),
-            ("right_edge", mask & (self.x > core)),
-        ):
-            rows, columns = np.nonzero(region_mask)
-            if (rows.size < min_points
-                    or np.unique(rows).size < min_rows
-                    or np.unique(columns).size < min_columns):
-                continue
-            distance = float(np.min(self.z[region_mask]))
-            candidates.append(dict(
-                region=region,
-                nearest_forward_m=round(distance, 3),
-                support_pixels=int(rows.size),
-            ))
-        if not candidates:
-            return None
-        # Return compact evidence for at most the two closest affected zones.
-        # Which surface is a person, wall or furniture remains UNKNOWN.
-        candidates.sort(key=lambda item: item["nearest_forward_m"])
-        return dict(
-            source="current_public_depth",
-            identity="unverified_obstacle",
-            affected_regions=candidates[:2],
-            robot_radius_m=cam.robot_radius,
-        )
+        core = radius * 0.25
+        zones = (("left_edge", x < -core), ("center", np.abs(x) <= core),
+                 ("right_edge", x > core))
+        for prediction, level_mask in levels:
+            candidates = []
+            for region, zone in zones:
+                mask = level_mask & zone
+                count = int(np.count_nonzero(mask))
+                if prediction == "sparse_overlap":
+                    # A thin upright edge may appear on nonadjacent rows.
+                    # Require height support at nearly the same ground position.
+                    if (count < 3 or np.unique(rows[mask]).size < 3
+                            or np.ptp(x[mask]) > 0.2 * radius or np.ptp(z[mask]) > 0.2 * radius
+                            or np.ptp(self.height[rows[mask], columns[mask]]) < 0.3 * radius):
+                        continue
+                elif (count < min_points or np.unique(rows[mask]).size < min_rows
+                        or np.unique(columns[mask]).size < min_columns):
+                    continue
+                # A supported patch inside the margin alone warrants another
+                # view. Require physical overlap within that patch for a veto.
+                if prediction == "likely_contact" and np.count_nonzero(clearance[mask] <= 0) < min_points:
+                    continue
+                item = dict(region=region, nearest_forward_m=round(float(z[mask].min()), 3),
+                            support_pixels=count)
+                if prediction:
+                    item["swept_clearance_m"] = round(float(clearance[mask].min()), 3)
+                candidates.append(item)
+            if candidates:
+                if (prediction == "tight_clearance"
+                        and {"left_edge", "right_edge"}.issubset(p["region"] for p in candidates)
+                        and self._off_center_in_narrowing_gap(x, z, min_points)):
+                    prediction = "narrowing_passage"
+                candidates.sort(key=lambda item: item["nearest_forward_m"])
+                result = dict(source="current_public_depth", identity="unverified_obstacle",
+                              affected_regions=candidates[:2], robot_radius_m=radius)
+                if prediction == "sparse_overlap":
+                    result["unverified_side"] = candidates[0]["region"]
+                if prediction:
+                    result["next_step_prediction"] = prediction
+                return result
+        return None
+
+    def _off_center_in_narrowing_gap(self, x, z, min_points):
+        """Compare measured passage widths before and across the front of the next footprint."""
+        radius, step = self.camera.robot_radius, self.camera.forward_step
+        near = (z >= step - radius) & (z < step)
+        far = (z >= step) & (z <= step + radius)
+        widths = []
+        for band in (near, far):
+            left, right = -x[band & (x < -radius * 0.25)], x[band & (x > radius * 0.25)]
+            if min(left.size, right.size) < min_points:
+                return False
+            # Each edge needs several supporting returns; a single outlier
+            # must not make a parallel passage look like a wedge.
+            widths.append((np.percentile(left, 5), np.percentile(right, 5)))
+        left, right = widths[1]
+        margin = min(0.04, 0.4 * radius)
+        return (sum(widths[0]) - (left + right) >= margin
+                and abs(left - right) >= margin / 2 and min(left, right) < radius + margin)
 
     def central_forward_obstruction(self):
         """Conservative live Depth evidence for a *central* body obstruction.

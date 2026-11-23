@@ -22,8 +22,14 @@ from .simulator_evaluation import SimulatorMetricCapture, publish_run_metrics
 
 
 VIEW_ACTIONS = ("TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN")
+DEPTH_SEVERITY = {None: 0, "tight_clearance": 1, "margin_only": 2,
+                  "sparse_overlap": 3, "approach_confirmed": 4, "narrowing_passage": 4, "likely_contact": 5}
+REALIGN_PREDICTIONS = ("approach_confirmed", "narrowing_passage")
 FORWARD_INTERRUPTION_FEEDBACK = {
-    "FORWARD_BLOCKED": "Depth shows an obstacle within the next forward body's path. Observe and realign or choose a route around it.",
+    "FORWARD_BLOCKED": "Depth predicts contact on the next forward step. Observe and leave more room on the indicated side.",
+    "CHECK_LOW_CLEARANCE": "Safety margin only. Realign, or inspect with LOOK_DOWN and observe, then return to level and observe before one forward step.",
+    "UNVERIFIED_CLEARANCE": "Depth cannot verify room on the indicated side. Inspect that area. If it remains uncertain, realign before advancing.",
+    "REALIGN_FOR_CLEARANCE": "Leave more room on the tighter side. Realign and observe before advancing.",
     "REOBSERVE_FORWARD": "Inspect the current view before continuing forward. Leave clearance and use one step near obstacles.",
     "ROUTE_RECHECK": "Possible reversal. Check the next landmark in a fresh view before continuing.",
     "LOW_FORWARD_PROGRESS": "The last forward action made little progress along its heading. Observe, then realign or reroute before trying again.",
@@ -65,15 +71,19 @@ class CodexEpisode:
         self._last_observed_step = None
         self._view_needs_observe = False
         self._last_observed_risk = False
-        self._low_view_heading = None
-        self._low_view_reusable = False
+        self._last_observed_gaps = {}
+        self._last_observed_edge = None
+        self._low_step_covered = False
+        self._low_view_depth = None
+        self._low_blind_risk = None
+        self._low_front_margin = {}
         self._forward_run_heading = 0.0
         self._forward_run_length = 0
         self._route_recheck_steps = 0
         self._turn_total_deg = 0.0
         self._turn_net_deg = 0.0
         self._recent_stalls = []
-        self._unreviewed_stall_heading = None
+        self._stalled_heading = None
         # Grant one extra public Depth frame after a stall; do not
         # repeatedly send it for the same blocked approach.
         self._stall_depth_pending = False
@@ -138,6 +148,53 @@ class CodexEpisode:
         self.current_id = self._save(observation)
         self.current = observation
 
+    def _front_margin(self, risk):
+        if not risk or risk.get("next_step_prediction") != "margin_only":
+            return {}
+        # Beside the segment the robot moves parallel to the obstacle.
+        # Beyond the endpoint the separation is still shrinking at step end.
+        return {r["region"]: r["nearest_forward_m"] for r in risk["affected_regions"]
+                if r["nearest_forward_m"] > self.camera.forward_step}
+
+    def _forward_risk(self, geometry, live):
+        if self.pitch_deg == 0 and self._low_front_margin:
+            for side, distance in self._front_margin(live).items():
+                low = self._low_front_margin.get(side)
+                if low is not None and abs(distance - low) <= min(0.02, 0.08 * self.camera.forward_step):
+                    live = dict(live, next_step_prediction="approach_confirmed", source="level_and_low_depth")
+                    break
+        missing_side = geometry.unresolved_tight_side(live, self._low_view_depth)
+        if self._low_blind_risk is not None:
+            old = self._low_blind_risk["next_step_prediction"]
+            if DEPTH_SEVERITY[old] > DEPTH_SEVERITY[(live or {}).get("next_step_prediction")]:
+                live = self._low_blind_risk
+        if (live or {}).get("next_step_prediction") in (*REALIGN_PREDICTIONS, "likely_contact", "sparse_overlap"):
+            return live
+        if self._stalled_heading is not None and not missing_side:
+            turn = (self._heading_deg - self._stalled_heading + 180) % 360 - 180
+            if abs(turn) <= 30:
+                missing_side = geometry.unresolved_step_region(self._low_view_depth)
+        if missing_side:
+            return dict(live or {"source": "current_public_depth"}, unverified_side=missing_side)
+        return live
+
+    def _near_floor_hidden(self, geometry):
+        return not self._low_step_covered and geometry.near_surface_at_lower_edge()
+
+    def _record_low_view(self, geometry, live):
+        self._low_view_depth = (geometry.pitch_deg, geometry.depth)
+        self._low_front_margin = self._front_margin(live)
+        self._low_step_covered = geometry.low_view_covers_step()
+        hidden = geometry.forward_body_risk(below_level_only=True) or {}
+        prediction = hidden.get("next_step_prediction")
+        prior = self._low_blind_risk
+        reviewed = prior is None or (prior["pitch_deg"] == self.pitch_deg and self._low_step_covered)
+        if prediction and (reviewed or
+                DEPTH_SEVERITY[prediction] > DEPTH_SEVERITY[prior["next_step_prediction"]]):
+            self._low_blind_risk = dict(hidden, source="same_stance_low_depth", pitch_deg=self.pitch_deg)
+        elif reviewed:
+            self._low_blind_risk = None
+
     def observe(self, *, include_depth=None):
         ident = self._start_tool("observe")
         # Re-render through the public sensor suite; no privileged pose/goal data.
@@ -148,7 +205,12 @@ class CodexEpisode:
         frame.save(buffer, format="PNG")
         geometry = Geometry(self.current, self.camera, margin=0.0)
         obstacle = geometry.central_forward_obstruction()
-        body_risk = geometry.forward_body_risk()
+        live = geometry.forward_body_risk()
+        if not self.done and self.pitch_deg < 0:
+            self._record_low_view(geometry, live)
+        body_risk = self._forward_risk(geometry, live)
+        occluded_side = geometry.occluded_side()
+        near_floor_hidden = not self.done and self._near_floor_hidden(geometry)
         stall_inspection = self._stall_depth_pending and not self.done
         view = (self._heading_deg % 360, self.pitch_deg)
         depth_reason = None
@@ -158,6 +220,8 @@ class CodexEpisode:
             depth_reason = "near_body_risk"
         elif stall_inspection:
             depth_reason = "post_stall_inspection"
+        elif near_floor_hidden:
+            depth_reason = "near_floor_hidden"
         elif include_depth:
             depth_reason = "requested"
         elif not self.done and view != self._last_observed_view:
@@ -177,24 +241,32 @@ class CodexEpisode:
         }
         if send_depth:
             info["depth_reason"] = depth_reason
+        if occluded_side:
+            info["occluded_side"] = occluded_side
         if obstacle["confirmed"]:
             info["front_obstacle_m"] = obstacle["nearest_along_m"]
         if body_risk is not None:
             info["near_body_risk"] = body_risk
             if not self.done:
-                if geometry.forward_body_risk(next_step_only=True) is not None:
+                if body_risk.get("next_step_prediction") in (*REALIGN_PREDICTIONS, "likely_contact"):
                     info["forward_blocked_by_depth"] = True
-                elif geometry.diagnose(0, self.camera.forward_step)["unknown_sweep_pixels"]:
+                elif (body_risk.get("unverified_side")
+                      or geometry.diagnose(0, self.camera.forward_step)["unknown_sweep_pixels"]):
                     info["forward_clearance_unknown"] = True
-        has_risk = obstacle["confirmed"] or body_risk is not None
-        if not self.done and view[1] < 0 and send_depth:
-            self._low_view_heading = view[0]
-            self._low_view_reusable = True
-        if (not self.done and view[1] == 0 and has_risk
-                and view[0] != self._low_view_heading
+        if near_floor_hidden:
+            info["forward_clearance_unknown"] = True
+        has_risk = obstacle["confirmed"] or body_risk is not None or near_floor_hidden
+        margin_needs_view = (body_risk and body_risk.get("next_step_prediction") == "margin_only"
+                             and not self._low_step_covered)
+        if (not self.done and view[1] == 0 and (has_risk or stall_inspection)
+                and not self._low_step_covered
                 and (not self._last_observed_risk or view != self._last_observed_view
                      or self._last_observed_step != len(self.actions))):
             info["look_down_for_clearance"] = True
+        if not self.done and margin_needs_view:
+            info["forward_clearance_unknown"] = True
+            if view[1] == 0:
+                info["look_down_for_clearance"] = True
         if self._recent_stalls and not self.done:
             hint = self._motion_hint(())
             if hint:
@@ -207,7 +279,10 @@ class CodexEpisode:
         self._last_observed_step = len(self.actions)
         self._view_needs_observe = False
         self._last_observed_risk = has_risk
-        self._unreviewed_stall_heading = None
+        self._last_observed_gaps = {
+            r["region"]: r["swept_clearance_m"] for r in (body_risk or {}).get("affected_regions", [])
+            if "swept_clearance_m" in r}
+        self._last_observed_edge = occluded_side
         return info, base64.b64encode(buffer.getvalue()).decode("ascii"), depth_data
 
     def _begin_route_recheck(self):
@@ -296,6 +371,11 @@ class CodexEpisode:
                 interruption = "NO_VISUAL_PROGRESS"
         if action in VIEW_ACTIONS:
             self._view_needs_observe = True
+        if forward or action in ("TURN_LEFT", "TURN_RIGHT"):
+            self._low_step_covered = False
+            self._low_view_depth = None
+            self._low_blind_risk = None
+            self._low_front_margin = {}
         if action in ("TURN_LEFT", "TURN_RIGHT"):
             angle = self.camera.turn_angle * (1 if action == "TURN_RIGHT" else -1)
             self._heading_deg += angle
@@ -303,10 +383,6 @@ class CodexEpisode:
             self._turn_total_deg += abs(angle)
         elif forward:
             heading = self._heading_deg % 360
-            # Reuse a low view for at most one straight step.
-            if interruption or heading != self._low_view_heading or not self._low_view_reusable:
-                self._low_view_heading = None
-            self._low_view_reusable = False
             if progress is not None and not interruption:
                 self._forward_run_length = (self._forward_run_length + 1
                                             if heading == self._forward_run_heading else 1)
@@ -318,8 +394,7 @@ class CodexEpisode:
             if interruption:
                 self._recent_stalls.append((index, self._heading_deg))
                 self._recent_stalls = self._recent_stalls[-2:]
-                if interruption == "LOW_FORWARD_PROGRESS":
-                    self._unreviewed_stall_heading = self._heading_deg % 360
+                self._stalled_heading = heading if interruption == "LOW_FORWARD_PROGRESS" else None
                 if not self._stall_depth_used:
                     self._stall_depth_pending = True
                     self._stall_depth_used = True
@@ -327,7 +402,7 @@ class CodexEpisode:
                 self._turn_total_deg = 0.0
                 self._turn_net_deg = 0.0
                 self._recent_stalls.clear()
-                self._unreviewed_stall_heading = None
+                self._stalled_heading = None
                 self._stall_depth_pending = False
                 self._stall_depth_used = False
         row = {
@@ -383,19 +458,26 @@ class CodexEpisode:
                 interruption = None
                 risk = None
                 progress = None
+                tight_forward = False
                 for action in requested:
                     if self.done:
                         break
                     reviewing_forward = False
+                    edge = None
                     if action == "MOVE_FORWARD":
+                        if tight_forward:
+                            risk = None  # The previous prediction was for the step just taken.
+                            interruption = "REOBSERVE_FORWARD"
+                            break
                         if (self._begin_route_recheck()
                                 or (self._route_recheck_steps
                                     and self._last_observed_step != len(self.actions))):
                             interruption = "ROUTE_RECHECK"
                             break
                         reviewing_forward = self._route_recheck_steps > 0
-                        if (self._view_needs_observe
-                                or self._unreviewed_stall_heading == self._heading_deg % 360):
+                        unreviewed_stall = (self._stalled_heading == self._heading_deg % 360
+                                            and self._last_observed_step != len(self.actions))
+                        if self._view_needs_observe or unreviewed_stall:
                             interruption = "REOBSERVE_FORWARD"
                             break
                         if not executed:
@@ -406,18 +488,46 @@ class CodexEpisode:
                             except (ValueError, RuntimeError, OSError) as error:
                                 raise RuntimeError("Could not refresh RGB-D before MOVE_FORWARD") from error
                         geometry = Geometry(self.current, self.camera, margin=0.0)
-                        risk = geometry.forward_body_risk()
-                        if risk is not None:
-                            obstruction = geometry.forward_body_risk(next_step_only=True)
-                            if obstruction is not None:
-                                risk = obstruction
-                                interruption = "FORWARD_BLOCKED"
-                                break
-                            if "MOVE_FORWARD" in executed:
+                        risk = self._forward_risk(geometry, geometry.forward_body_risk())
+                        prediction = (risk or {}).get("next_step_prediction")
+                        if prediction == "likely_contact":
+                            interruption = "FORWARD_BLOCKED"
+                            break
+                        if risk and risk.get("unverified_side"):
+                            interruption = "UNVERIFIED_CLEARANCE"
+                            break
+                        if prediction in REALIGN_PREDICTIONS:
+                            interruption = "REALIGN_FOR_CLEARANCE"
+                            break
+                        if prediction == "margin_only" and (not self._low_step_covered or self.pitch_deg != 0):
+                            interruption = "CHECK_LOW_CLEARANCE"
+                            break
+                        near_floor_hidden = self._near_floor_hidden(geometry)
+                        tight_forward = near_floor_hidden or prediction in ("tight_clearance", "margin_only")
+                        reviewed = (self._last_observed_step == len(self.actions)
+                                    and self._last_observed_risk)
+                        if reviewed and prediction == "tight_clearance":
+                            # Refreshing the sensor may reveal a new or closer
+                            # obstacle after the model reviewed the last image.
+                            tolerance = min(0.02, 0.2 * self.camera.robot_radius)
+                            reviewed = all(
+                                self._last_observed_gaps.get(r["region"], float("inf"))
+                                <= r["swept_clearance_m"] + tolerance for r in risk["affected_regions"])
+                        if (risk and executed) or (tight_forward and (executed or not reviewed)):
+                            interruption = "REOBSERVE_FORWARD"
+                            break
+                        edge = geometry.occluded_side()
+                        if edge:
+                            edge_reviewed = (self._last_observed_step == len(self.actions)
+                                             and self._last_observed_edge == edge)
+                            if executed or not edge_reviewed:
                                 interruption = "REOBSERVE_FORWARD"
                                 break
+                            tight_forward = True
                     interruption, progress = self._atomic(action, ident, "codex")
                     executed.append(action)
+                    if edge:
+                        self._view_needs_observe = True  # Stepping past the edge reveals a new view.
                     if interruption:
                         break  # The remaining actions, including STOP, are not executed.
                     if reviewing_forward and len(executed) < len(requested) and not self.done:
@@ -438,6 +548,8 @@ class CodexEpisode:
                     result["motion_feedback"] = FORWARD_INTERRUPTION_FEEDBACK[interruption]
                     if risk is not None:
                         result["near_body_risk"] = risk
+                    if edge and interruption == "REOBSERVE_FORWARD":
+                        result["occluded_side"] = edge
                     if interruption == "LOW_FORWARD_PROGRESS":
                         result["forward_progress_m"] = round(progress, 4)
                 if not self.done:

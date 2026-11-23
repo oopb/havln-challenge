@@ -189,12 +189,13 @@ class CodexEpisodeTests(unittest.TestCase):
         def image():
             raw = clear_image()
             if self.env.actions:
-                raw["depth"][3:9, 9:11] = 0.28
+                raw["depth"][3:9, 7:9] = 0.36  # just beyond the nominal end cap
             return raw
 
         with patch.object(self.env, "image", side_effect=image):
             reply = self.controller.step(["MOVE_FORWARD"] * 3)
-        self.assertEqual(reply["status"], "FORWARD_BLOCKED")
+        self.assertEqual(reply["status"], "CHECK_LOW_CLEARANCE")
+        self.assertEqual(reply["near_body_risk"]["next_step_prediction"], "margin_only")
         self.assertEqual(reply["executed"], ["MOVE_FORWARD"])
         self.assertEqual(reply["skipped_count"], 2)
         self.assertEqual(reply["remaining_actions"], 3)
@@ -202,12 +203,92 @@ class CodexEpisodeTests(unittest.TestCase):
         row = json.loads((self.controller.directory / "steps.jsonl").read_text())
         self.assertEqual(Path(row["post_file"]).stem, reply["last_observation_id"])
 
+    def test_margin_requires_valid_low_view_then_one_level_step(self):
+        agent = CodexEpisode(self.env, camera(), "1", "test", 32,
+                             Path(self.tempdir.name) / "margin")
+        margin = self.env.image()
+        margin["depth"][3:9, 7:9] = 0.36
+        invalid = self.env.image()
+        invalid["depth"].fill(0)
+        for low, allowed in ((invalid, False), (self.env.image(), True)):
+            agent.step(["LOOK_DOWN"])
+            with patch.object(self.env, "get_observations_at", return_value=low):
+                agent.observe()
+            agent.step(["LOOK_UP"])
+            with patch.object(self.env, "get_observations_at", return_value=margin):
+                info, _, _ = agent.observe()
+                self.assertNotIn("forward_blocked_by_depth", info)
+                moved = agent.step(["MOVE_FORWARD"] * 2)
+            self.assertEqual(moved["executed"], ["MOVE_FORWARD"] if allowed else [])
+            self.assertEqual(moved["status"], "REOBSERVE_FORWARD" if allowed else "CHECK_LOW_CLEARANCE")
+        with patch.object(self.env, "get_observations_at", return_value=margin):
+            self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "CHECK_LOW_CLEARANCE")
+
+    def test_low_obstacle_stays_blocked_at_level_until_turn(self):
+        agent = CodexEpisode(self.env, camera(), "1", "test", 32,
+                             Path(self.tempdir.name) / "hidden")
+        low = self.env.image()
+        low["depth"][-3:, :] = 0.2
+        agent.step(["LOOK_DOWN"])
+        with patch.object(self.env, "get_observations_at", return_value=low):
+            agent.observe()
+        agent.step(["LOOK_UP"])
+        info, _, _ = agent.observe()
+        self.assertEqual(info["near_body_risk"]["source"], "same_stance_low_depth")
+        self.assertTrue(info["forward_blocked_by_depth"])
+        self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], [])
+        agent.step(["TURN_RIGHT", "TURN_LEFT"])
+        info, _, _ = agent.observe()
+        self.assertNotIn("near_body_risk", info)
+        self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_same_front_margin_in_both_views_requires_realignment(self):
+        from havln_agent.perception import Geometry
+
+        agent = CodexEpisode(self.env, camera(), "1", "test", 32,
+                             Path(self.tempdir.name) / "front_margin")
+        def wall_at_pitch(pitch):
+            raw = self.env.image()
+            obs = adapt_observation(raw, camera())
+            obs.pitch_deg = pitch
+            g = Geometry(obs, camera(), margin=0)
+            raw["depth"] = (0.36 / g.ray_forward).astype(np.float32)
+            return raw
+
+        agent.step(["LOOK_DOWN"])
+        with patch.object(self.env, "get_observations_at", return_value=wall_at_pitch(agent.pitch_deg)):
+            agent.observe()
+        agent.step(["LOOK_UP"])
+        with patch.object(self.env, "get_observations_at", return_value=wall_at_pitch(0)):
+            info, _, _ = agent.observe()
+            self.assertEqual(info["near_body_risk"]["next_step_prediction"], "approach_confirmed")
+            self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "REALIGN_FOR_CLEARANCE")
+        # Once the central obstacle clears, the low view's side gaps become
+        # the governing evidence. Show them before accepting the next step.
+        self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "REOBSERVE_FORWARD")
+        self.assertEqual(agent.observe()[0]["near_body_risk"]["source"], "same_stance_low_depth")
+        self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_lower_edge_cue_pauses_a_batch_without_reporting_contact(self):
+        image = self.env.image()
+        image["depth"][-2:, 7:9] = 0.7
+        with patch.object(self.env, "get_observations_at", return_value=image):
+            first = self.controller.step(["MOVE_FORWARD"])
+            self.assertEqual(first["executed"], [])
+            info, _, depth = self.controller.observe()
+            self.assertIsNotNone(depth)
+            self.assertEqual(info["depth_reason"], "near_floor_hidden")
+            self.assertTrue(info["look_down_for_clearance"])
+            self.assertTrue(info["forward_clearance_unknown"])
+            self.assertNotIn("forward_blocked_by_depth", info)
+            self.assertEqual(self.controller.step(["MOVE_FORWARD"] * 2)["executed"], ["MOVE_FORWARD"])
+
     def test_further_side_risk_allows_first_step_then_asks_to_observe(self):
         clear_image = self.env.image
 
         def image():
             raw = clear_image()
-            raw["depth"][3:9, 9:11] = 0.37
+            raw["depth"][3:9, 8:10] = 0.44
             return raw
 
         with patch.object(self.env, "image", side_effect=image):
@@ -216,6 +297,133 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(reply["executed"], ["MOVE_FORWARD"])
         self.assertEqual(reply["skipped_count"], 2)
         self.assertIn("near_body_risk", reply)
+
+    def test_tight_clearance_requires_observation_then_allows_one_step(self):
+        clear_image = self.env.image
+
+        def image():
+            raw = clear_image()
+            if not self.env.actions:
+                raw["depth"][3:9, 9:11] = 0.37
+            return raw
+
+        with patch.object(self.env, "image", side_effect=image):
+            first = self.controller.step(["MOVE_FORWARD"])
+            self.assertEqual(first["status"], "REOBSERVE_FORWARD")
+            self.assertEqual(first["executed"], [])
+            info, _, depth = self.controller.observe()
+            self.assertIsNotNone(depth)
+            self.assertEqual(info["near_body_risk"]["next_step_prediction"], "tight_clearance")
+            self.assertNotIn("forward_blocked_by_depth", info)
+            reviewed = self.controller.step(["MOVE_FORWARD"] * 3)
+            self.assertEqual(reviewed["executed"], ["MOVE_FORWARD"])
+            self.assertEqual(reviewed["status"], "REOBSERVE_FORWARD")
+            self.controller.observe()
+            self.assertEqual(self.controller.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_tight_gap_with_missing_side_requires_targeted_low_view(self):
+        agent = CodexEpisode(self.env, camera(), "1", "test", 32,
+                             Path(self.tempdir.name) / "missing-side")
+        level = self.env.image()
+        level["depth"][5:11, 11:13] = 0.25
+        level["depth"][6:9, 9:11] = 0
+        with patch.object(self.env, "get_observations_at", return_value=level):
+            info, _, _ = agent.observe()
+            self.assertEqual(info["near_body_risk"]["unverified_side"], "right_edge")
+            self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "UNVERIFIED_CLEARANCE")
+        agent.step(["LOOK_DOWN"])
+        agent.observe()
+        agent.step(["LOOK_UP"])
+        with patch.object(self.env, "get_observations_at", return_value=level):
+            info, _, _ = agent.observe()
+            self.assertNotIn("unverified_side", info["near_body_risk"])
+            self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+            agent.observe()
+            self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "UNVERIFIED_CLEARANCE")
+
+    def test_narrowing_passage_holds_the_batch_until_heading_is_clear(self):
+        risk = {"next_step_prediction": "narrowing_passage", "affected_regions": [
+            {"region": "left_edge", "swept_clearance_m": 0.066},
+            {"region": "right_edge", "swept_clearance_m": 0.032}]}
+        with patch("havln_agent.codex_episode.Geometry.forward_body_risk", return_value=risk):
+            self.assertTrue(self.controller.observe()[0]["forward_blocked_by_depth"])
+            result = self.controller.step(["MOVE_FORWARD"] * 2)
+            self.assertEqual(result["status"], "REALIGN_FOR_CLEARANCE")
+            self.assertEqual(result["executed"], [])
+        self.controller.step(["TURN_LEFT"])
+        self.controller.observe()
+        self.assertEqual(self.controller.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_new_or_narrowing_side_gap_requires_its_own_observation(self):
+        frame = self.env.image()
+        frame["depth"][3:9, 9:11] = 0.37
+        with patch.object(self.env, "get_observations_at", return_value=frame):
+            self.controller.observe()
+            frame["depth"] = np.fliplr(frame["depth"])
+            reply = self.controller.step(["MOVE_FORWARD"])
+            self.assertEqual(reply["status"], "REOBSERVE_FORWARD")
+            self.assertEqual(reply["executed"], [])
+            self.controller.observe()
+            frame["depth"][3:9, 5:7] = 0.34
+            self.assertEqual(self.controller.step(["MOVE_FORWARD"])["status"], "REOBSERVE_FORWARD")
+            self.controller.observe()
+            self.assertEqual(self.controller.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_sparse_overlap_holds_forward_only_while_present(self):
+        frame = self.env.image()
+        frame["depth"][3:9, 9:11] = 0.32
+        with patch.object(self.env, "get_observations_at", return_value=frame):
+            info, _, _ = self.controller.observe()
+            self.assertEqual(info["near_body_risk"]["next_step_prediction"], "sparse_overlap")
+            self.assertTrue(info["forward_clearance_unknown"])
+            self.assertNotIn("forward_blocked_by_depth", info)
+            self.assertEqual(self.controller.step(["MOVE_FORWARD"])["status"], "UNVERIFIED_CLEARANCE")
+        self.assertEqual(self.controller.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_stall_retry_checks_fresh_depth_on_nearby_heading(self):
+        agent = CodexEpisode(self.env, camera(), "1", "test", 32,
+                             Path(self.tempdir.name) / "retry-clearance")
+        pose = SimpleNamespace(position=np.zeros(3), rotation=SimpleNamespace(w=1, x=0, y=0, z=0))
+        self.env.get_agent_state = lambda: pose
+        self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "LOW_FORWARD_PROGRESS")
+        agent.step(["TURN_RIGHT", "TURN_RIGHT"])
+        frame = self.env.image()
+        frame["depth"][5:9, 9:11] = 0
+        with patch.object(self.env, "get_observations_at", return_value=frame):
+            info, _, _ = agent.observe()
+            self.assertEqual(info["near_body_risk"]["unverified_side"], "right_edge")
+            self.assertTrue(info["forward_clearance_unknown"])
+            self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "UNVERIFIED_CLEARANCE")
+        agent.step(["LOOK_DOWN"])
+        agent.observe()  # clear depth on this heading
+        agent.step(["LOOK_UP"])
+        with patch.object(self.env, "get_observations_at", return_value=frame):
+            info, _, _ = agent.observe()
+            self.assertNotIn("forward_clearance_unknown", info)
+            self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+            # After moving, the previous low view can no longer clear these rays.
+            self.assertTrue(agent.observe()[0]["forward_clearance_unknown"])
+            agent.step(["TURN_RIGHT"] * 3)
+            self.assertNotIn("near_body_risk", agent.observe()[0])
+
+    def test_batch_stops_at_new_occluding_edge_and_reobserves_after_passing(self):
+        clear = self.env.image
+        def image():
+            raw = clear()
+            if len(self.env.actions) == 1:
+                raw["depth"][4:10, :5] = 0.4
+            return raw
+
+        with patch.object(self.env, "image", side_effect=image):
+            reply = self.controller.step(["MOVE_FORWARD"] * 3)
+            self.assertEqual(reply["executed"], ["MOVE_FORWARD"])
+            self.assertEqual(reply["status"], "REOBSERVE_FORWARD")
+            info, _, _ = self.controller.observe()
+            self.assertEqual(info["occluded_side"], "left")
+            self.assertEqual(self.controller.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+            self.assertEqual(self.controller.step(["MOVE_FORWARD"])["status"], "REOBSERVE_FORWARD")
+            self.controller.observe()
+            self.assertIn("MOVE_FORWARD", self.controller.step(["MOVE_FORWARD"])["executed"])
 
     def test_turn_then_observe_then_forward_uses_new_heading_depth(self):
         clear_image = self.env.image
@@ -518,7 +726,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "RUNNING")
         self.assertEqual(resumed["executed"], ["MOVE_FORWARD"] * 2)
 
-    def test_low_depth_view_avoids_repeated_cue_for_one_straight_step(self):
+    def test_low_depth_view_suppresses_cue_only_until_first_forward_step(self):
         env = FakeHabitat()
         agent = CodexEpisode(env, camera(), "1", "test", 32,
                              Path(self.tempdir.name) / "low_view")
@@ -536,14 +744,12 @@ class CodexEpisodeTests(unittest.TestCase):
         early = agent.step(["MOVE_FORWARD"])
         self.assertEqual(early["status"], "REOBSERVE_FORWARD")
         self.assertEqual(early["executed"], [])
-        level, _, depth = agent.observe()
+        with patch.object(env, "get_observations_at", return_value=close):
+            level, _, depth = agent.observe()
         self.assertEqual(level["pitch_deg"], 0)
         self.assertIsNotNone(depth)
+        self.assertNotIn("look_down_for_clearance", level)
         self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
-        with patch.object(env, "get_observations_at", return_value=close):
-            info, _, _ = agent.observe()
-        self.assertNotIn("look_down_for_clearance", info)
-        agent.step(["MOVE_FORWARD"])
         with patch.object(env, "get_observations_at", return_value=close):
             info, _, _ = agent.observe()
         self.assertTrue(info["look_down_for_clearance"])
@@ -986,12 +1192,19 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertIn("Keep a safe gap", PROMPT)
         self.assertIn("keep moving when clear", PROMPT)
         self.assertIn("Follow landmarks in order", PROMPT)
-        self.assertIn("exact stopping place", PROMPT)
+        self.assertIn("unverified_side", PROMPT)
+        self.assertIn("occluded_side", PROMPT)
+        self.assertIn(
+            "Before STOP, confirm the exact stopping place and that the last required route segment is complete. "
+            "If asked to stop atop the final set of stairs, verify you have crossed that set and are on its "
+            "top landing. An earlier landing is insufficient.", PROMPT.split("\n\n"))
         self.assertIn("magenta=invalid", PROMPT)
         self.assertIn("next unverified landmark", PROMPT)
         self.assertIn("motion_hint", PROMPT)
         self.assertIn("favor longer MOVE_FORWARD batches", PROMPT)
         self.assertIn("take one MOVE_FORWARD, then observe again", PROMPT)
+        self.assertIn("turn about 90 degrees in place, observe, and follow the next edge straight", PROMPT)
+        self.assertIn("Never squeeze through to test the gap, even without a warning", PROMPT)
         self.assertIn("parallel to the furniture edge", PROMPT)
         self.assertIn("Do not cut diagonally across a doorway", PROMPT)
         self.assertIn("until the whole body has cleared the corner or door frame", PROMPT)
@@ -1005,7 +1218,6 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertIn("call observe and wait for its result", PROMPT)
         self.assertIn("short turn batches", PROMPT)
         self.assertIn("If ROUTE_RECHECK appears", PROMPT)
-        self.assertIn("the last required route segment is complete", PROMPT)
         self.assertIn("If forward_blocked_by_depth appears", PROMPT)
         self.assertIn("Do not repeatedly retry a stalled direction", PROMPT)
         self.assertIn("left/right at the place specified", PROMPT)

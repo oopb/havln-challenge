@@ -49,8 +49,8 @@ def validate_options(parser, args):
         parser.error("--max-steps must be in 1..500")
     if not 1 <= args.timeout_seconds <= 14400:
         parser.error("--timeout-seconds must be in 1..14400")
-    if not 1 <= args.batch <= 32:
-        parser.error("--batch must be 1..32 processes per GPU")
+    if args.batch < 1:
+        parser.error("--batch must be a positive number of processes per GPU")
     if not args.gpu_ids or len(set(args.gpu_ids)) != len(args.gpu_ids) or min(args.gpu_ids) < 0:
         parser.error("--gpu-ids must be distinct nonnegative integers")
     if not Path(args.output_dir).is_absolute() or args.output_dir == "/":

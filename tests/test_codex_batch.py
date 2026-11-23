@@ -137,13 +137,14 @@ class CodexBatchTests(unittest.TestCase):
                            "total_tokens": 123, "status": "complete"}}))):
             base = ["--output-dir", "/workspace/agent-runs/test-batch",
                     "--episode-start", "4", "--episode-limit", "1",
-                    "--no-auto-archive"]
+                    "--batch", "64", "--no-auto-archive"]
             self.assertEqual(main(base + ["--preflight"]), 0)
             reserve.assert_not_called()
             batch.assert_not_called()
             self.assertEqual(main(base), 0)
             reserve.assert_called_once()
             batch.assert_called_once()
+            self.assertEqual(batch.call_args.args[0].batch, 64)
             archive.assert_not_called()
 
     def test_zip_dedup_and_replay_resolve_all_original_observation_ids(self):

@@ -49,6 +49,134 @@ class ForwardBodyRiskTests(unittest.TestCase):
         self.assertIsNone(
             Geometry(observed(d), camera(), margin=0).forward_body_risk())
 
+    def test_rounded_sweep_distinguishes_contact_from_corner_clearance(self):
+        # Same wall depth, different lateral offset at the rounded end of a step.
+        for columns, prediction in ((slice(124, 132), "margin_only"),
+                                    (slice(165, 174), "tight_clearance")):
+            with self.subTest(prediction=prediction):
+                depth = np.full((256, 256), 0.4, dtype=np.float32)
+                depth[110:140, columns] = 0.036  # a wall 0.36 m ahead
+                g = Geometry(observed(depth), camera(), margin=0)
+                risk = g.forward_body_risk()
+                self.assertEqual(risk["next_step_prediction"], prediction)
+                self.assertGreater(risk["affected_regions"][0]["swept_clearance_m"], 0)
+                self.assertEqual(g.forward_body_risk(next_step_only=True) is not None,
+                                 prediction == "likely_contact")
+
+    def test_floor_seen_looking_down_does_not_predict_collision(self):
+        cam = camera()
+        g = Geometry(observed(np.ones((256, 256)), pitch=-75), cam, margin=0)
+        floor = -cam.camera_height / g.ray_height / cam.max_depth
+        self.assertIsNone(Geometry(observed(floor, pitch=-75), cam, margin=0)
+                          .forward_body_risk())
+
+    def test_close_surface_at_level_image_edge_indicates_blind_area(self):
+        depth = np.full((256, 256), 0.4, dtype=np.float32)
+        depth[-8:, 116:140] = 0.075
+        g = Geometry(observed(depth), camera(), margin=0)
+        self.assertTrue(g.near_surface_at_lower_edge())
+        self.assertIsNone(g.forward_body_risk())
+        depth[-1, :] = 0
+        self.assertFalse(Geometry(observed(depth), camera(), margin=0).near_surface_at_lower_edge())
+
+    def test_low_view_needs_measured_rays_on_both_sides(self):
+        depth = np.full((256, 256), 0.4, dtype=np.float32)
+        self.assertTrue(Geometry(observed(depth, -30), camera(), 0).low_view_covers_step())
+        depth[:, :128] = 0
+        self.assertFalse(Geometry(observed(depth, -30), camera(), 0).low_view_covers_step())
+
+    def test_unknown_rays_must_intersect_same_side_at_obstacle_range(self):
+        depth = np.full((256, 256), 0.4, dtype=np.float32)
+        depth[145:190, 196:201] = 0.022
+        for cols, expected in ((slice(148, 152), "right_edge"),  # inside the right sweep
+                               (slice(105, 109), None),          # opposite side
+                               (slice(220, 224), None)):         # outside body radius
+            with self.subTest(cols=cols):
+                frame = depth.copy()
+                frame[170:175, cols] = 0
+                g = Geometry(observed(frame), camera(), 0)
+                risk = g.forward_body_risk()
+                self.assertEqual(risk["next_step_prediction"], "tight_clearance")
+                self.assertEqual(g.unresolved_tight_side(risk, None), expected)
+                low = np.full_like(g.depth, np.nan)
+                # Valid depth elsewhere in the low frame cannot clear these rays.
+                low[:, :128] = 4.0
+                self.assertEqual(g.unresolved_tight_side(risk, (-30, low)), expected)
+                low.fill(0.1)  # a nearer surface still occludes the test point
+                self.assertEqual(g.unresolved_tight_side(risk, (-30, low)), expected)
+                low.fill(4.0)
+                self.assertIsNone(g.unresolved_tight_side(risk, (-30, low)))
+
+    def test_side_occlusion_requires_valid_depth_beyond_a_near_flank(self):
+        depth = np.full((256, 256), 0.4, dtype=np.float32)
+        depth[100:160, :82] = 0.04
+        for frame, expected in ((depth, "left"), (depth[:, ::-1], "right"),
+                                (np.minimum(depth, depth[:, ::-1]), "both")):
+            self.assertEqual(Geometry(observed(frame), camera(), 0).occluded_side(), expected)
+        depth[:, 82:] = 0  # an invalid neighbor cannot establish an opening
+        self.assertIsNone(Geometry(observed(depth), camera(), 0).occluded_side())
+
+    def test_low_view_must_see_past_unknown_side_at_step_endpoint(self):
+        depth = np.full((256, 256), 0.4, dtype=np.float32)
+        depth[140:180, 242:247] = 0.015  # right obstacle, ~3.4 cm from the body
+        depth[144:152, 152:160] = 0
+        g = Geometry(observed(depth), camera(), 0)
+        risk = g.forward_body_risk()
+        self.assertEqual(risk["next_step_prediction"], "tight_clearance")
+        low = np.full_like(g.depth, 0.20)  # clears the near edge only
+        self.assertEqual(g.unresolved_tight_side(risk, (-30, low)), "right_edge")
+        low.fill(0.40)
+        self.assertIsNone(g.unresolved_tight_side(risk, (-30, low)))
+
+    def test_wider_side_gap_needs_review_when_base_and_same_side_are_unseen(self):
+        depth = np.full((256, 256), 0.4, dtype=np.float32)
+        depth[110:160, 224:230] = 0.0205  # right clearance just over 5 cm
+        depth[160:168, 150:157] = 0
+        g = Geometry(observed(depth), camera(), 0)
+        risk = g.forward_body_risk()
+        self.assertGreater(risk["affected_regions"][0]["swept_clearance_m"], 0.04)
+        self.assertIsNone(g.unresolved_tight_side(risk, None))
+        depth[-8:, 118:137] = 0.07  # a nearby surface continues below the level frame
+        g = Geometry(observed(depth), camera(), 0)
+        self.assertEqual(g.unresolved_tight_side(g.forward_body_risk(), None), "right_edge")
+        low = np.full_like(g.depth, 2.0)
+        self.assertIsNone(g.unresolved_tight_side(g.forward_body_risk(), (-30, low)))
+
+    def test_passage_must_both_narrow_and_leave_the_body_off_center(self):
+        cam = camera()
+        ray_x = (np.arange(cam.width) - (cam.width - 1) / 2) / (cam.width / 2)
+        # Each wall's lateral distance is its offset at the step endpoint
+        # plus slope * (step - z). Intersect it with each camera ray.
+        for widths, slopes, expected in (
+                ((0.166, 0.159), (0.24, 0.56), "narrowing_passage"),
+                ((0.159, 0.166), (0.56, 0.24), "narrowing_passage"),
+                ((0.159, 0.159), (0.5, 0.5), "tight_clearance"),
+                ((0.165, 0.125), (0, 0), "tight_clearance")):
+            with self.subTest(widths=widths, slopes=slopes):
+                depth = np.full((cam.height, cam.width), 0.4, dtype=np.float32)
+                for sign, offset, slope in zip((-1, 1), widths, slopes):
+                    denom = sign * ray_x + slope
+                    z = np.divide(offset + slope * cam.forward_step, denom,
+                                  out=np.full(cam.width, np.inf), where=denom > 0)
+                    wall = np.abs(z - cam.forward_step) <= cam.robot_radius
+                    depth[80:160, wall] = z[wall] / cam.max_depth
+                g = Geometry(observed(depth), cam, 0)
+                self.assertEqual(g.forward_body_risk()["next_step_prediction"], expected)
+                self.assertIsNone(g.forward_body_risk(next_step_only=True))
+
+    def test_thin_upright_returns_require_review_but_not_confirmed_contact(self):
+        depth = np.full((256, 256), 0.4, dtype=np.float32)
+        rows, cols = [35, 49, 63], [86, 85, 84]
+        depth[rows, cols] = [0.0229, 0.0233, 0.0236]
+        g = Geometry(observed(depth), camera(), 0)
+        self.assertEqual(g.forward_body_risk()["unverified_side"], "left_edge")
+        self.assertEqual(g.forward_body_risk()["next_step_prediction"], "sparse_overlap")
+        self.assertIsNone(g.forward_body_risk(next_step_only=True))
+        depth[63, 84] = 0.4
+        self.assertIsNone(Geometry(observed(depth), camera(), 0).forward_body_risk())
+        depth[63, 84] = 0.03  # a third return at a different range
+        self.assertIsNone(Geometry(observed(depth), camera(), 0).forward_body_risk())
+
     def test_isolated_noise_and_invalid_depth_do_not_claim_obstruction(self):
         d = np.zeros((256, 256), dtype=np.float32)
         d[107:110, 162:164] = 0.04
