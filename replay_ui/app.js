@@ -450,7 +450,7 @@ function scoreRate(value) {
 }
 function renderScoring(scoring) {
   const scored = scoring && scoring.status === 'scored';
-  const metrics = scored ? scoring.metrics : {};
+  const metrics = scored ? scoring.metrics : scoring?.available_run_metrics;
   $('officialScore').textContent = scored ? scoreNumber(scoring.score, 5) : '—';
   const episodeMeasured = scoring?.observed_episode || null;
   const components = scoring?.components || {};
@@ -459,7 +459,7 @@ function renderScoring(scoring) {
   const partial = scoring?.status === 'partial_metrics' || (!scored && measured);
   $('scoreStatus').textContent = scored ?
     (scoring?.reconstructed_from_observed_episodes ?
-      '已补全验证集参考碰撞 · 本地复算' : '本地复算 · 非官方成绩') :
+      '已按逐任务实测记录复算' : '本地复算 · 非官方成绩') :
     partial ? '已采集部分真实指标' :
     scoring?.status === 'invalid_metrics' ? '评测数据无效' : '缺少评测数据';
   $('scoreStatus').classList.toggle('warning', !scored);
@@ -495,14 +495,22 @@ function renderScoring(scoring) {
   $('scoreObserved').hidden = !observedBits.length;
   $('scoreObserved').textContent = observedBits.join(' · ') +
     (observedBits.length ? '（真实采集，非官方重放评分）' : '');
-  const selected = scoring?.requested_episodes ?? state.data?.counts?.actions ?? null;
+  const coverage = Object.entries(components).filter(([, c]) =>
+    c && c.episodes > 0 && c.episodes < scoring?.requested_episodes);
+  if (coverage.length) {
+    const names = {NE_m_observed: 'NE', arrival_success_rate_observed: '到达率',
+      raw_collisions_mean_observed: '原始碰撞', path_length_m_observed: '路径长度',
+      simulator_steps_mean_observed: '仿真步数'};
+    $('scoreObserved').textContent += ' · 实测覆盖 ' + coverage.map(([key, c]) =>
+      (names[key] || key) + ' ' + c.episodes + '/' + scoring.requested_episodes).join('，');
+  }
   $('scoreCoverage').textContent =
     (scoring?.split || state.data?.scoring_split || '') +
     (typeof scoring?.captured_complete === 'number' ?
-      ' · 真实采集 ' + scoring.captured_complete + '/' +
+      ' · 轨迹完整 ' + scoring.captured_complete + '/' +
         (scoring.requested_episodes || '?') + ' Episode' : '') +
     (scoring?.evaluated_episodes ?
-      ' · 完整评分 ' + scoring.evaluated_episodes + ' 个' :
+      ' · 纳入评分 ' + scoring.evaluated_episodes + ' 个' :
       measured ? ' · 完整 Score 暂不可用' : ' · 无已验证评分样本');
   $('scoringLimitations').textContent = (scoring?.limitations || [
     '仅保存动作与 RGB-D 的运行轨迹无法直接计算 SR、NE、CR、TCR。'

@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import random
 import signal
 import subprocess
 import sys
@@ -45,6 +44,8 @@ def discover_ids(args, split):
 
 
 def validate_options(parser, args):
+    if args.episode_ids is not None and (args.episode_start is not None or args.episode_limit is not None):
+        parser.error("--episode-ids cannot be combined with --episode-start or --episode-limit")
     if not 1 <= args.max_steps <= 500:
         parser.error("--max-steps must be in 1..500")
     if not 1 <= args.timeout_seconds <= 14400:
@@ -220,12 +221,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("phase1", "phase2"), default="phase2")
     parser.add_argument("--split", choices=("test", "val_seen", "val_unseen"))
-    parser.add_argument("--episode-start", type=int, default=1,
-                        help="Inclusive ORIGINAL dataset episode ID")
-    parser.add_argument("--episode-limit", type=int, default=1,
-                        help="Number of DISTINCT episodes to evaluate")
-    parser.add_argument("--random-episodes", action="store_true",
-                        help="Sample unique original IDs from [episode-start, split end]")
+    parser.add_argument("--episode-start", type=int,
+                        help="Inclusive ORIGINAL dataset episode ID for range selection (default: 1)")
+    parser.add_argument("--episode-limit", type=int,
+                        help="Number of episodes for sequential or random selection (default: 1)")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--random-episodes", action="store_true",
+                           help="Sample unique original IDs from [episode-start, split end]")
+    selection.add_argument("--episode-ids", type=int, nargs="+", action="extend", metavar="ID",
+                           help="Evaluate exactly these original IDs from the selected split, in list order")
     parser.add_argument("--seed", type=int, default=0,
                         help="Random selection seed and Habitat seed")
     parser.add_argument("--batch", type=int, default=1,
@@ -259,11 +263,15 @@ def main(argv=None):
         preflight(args)
         candidates = discover_ids(args, split)
         selected = select_ids(candidates, args.episode_start,
-                              args.episode_limit, args.random_episodes, args.seed)
+                              args.episode_limit, args.random_episodes, args.seed,
+                              episode_ids=args.episode_ids)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired) as error:
         parser.error("Batch preflight failed: " + str(error))
-    print("Episode selection:", "random" if args.random_episodes else "sequential",
+    mode = "random" if args.random_episodes else "sequential"
+    if args.episode_ids is not None:
+        mode = "explicit"
+    print("Episode selection:", mode,
           "| count:", len(selected), "| IDs:", selected, flush=True)
     if args.preflight:
         return 0
@@ -277,8 +285,9 @@ def main(argv=None):
             "architecture": "codex_batch_v1",
             "started_utc": datetime.now(timezone.utc).isoformat(),
             "phase": args.phase, "split": split,
-            "episode_start": args.episode_start,
-            "episode_limit": args.episode_limit,
+            "selection_mode": mode,
+            "episode_start": None if mode == "explicit" else (args.episode_start or 1),
+            "episode_limit": len(selected),
             "random_episodes": args.random_episodes,
             "selection_seed": args.seed, "selected_episode_ids": selected,
             "batch_per_gpu": args.batch, "gpu_ids": args.gpu_ids,

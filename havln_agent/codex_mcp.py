@@ -36,7 +36,7 @@ TOOLS = [
             "FORWARD_BLOCKED means Depth shows an obstacle in the "
             "next step's body path. REOBSERVE_FORWARD asks for a fresh view. "
             "ROUTE_RECHECK asks for a fresh view of the next landmark after a possible reversal. "
-            "LOW_FORWARD_PROGRESS and NO_VISUAL_PROGRESS stop the batch after "
+            "SHORT_FORWARD_STEP, LOW_FORWARD_PROGRESS or NO_VISUAL_PROGRESS end the batch after "
             "an attempted forward. Observe and realign or reroute. "
             "If post-action capture fails, the TOOL_ERROR receipt still lists "
             "actions already executed; never repeat those actions."
@@ -50,6 +50,11 @@ TOOLS = [
                         "STOP", "MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT",
                         "LOOK_UP", "LOOK_DOWN",
                     ]},
+                },
+                "person_box": {
+                    "type": "array", "minItems": 4, "maxItems": 4,
+                    "items": {"type": "number", "minimum": 0, "maximum": 1},
+                    "description": "When advancing past a nearby person, bound them in the latest RGB: [left,top,right,bottom], normalized 0..1.",
                 },
             },
             "required": ["actions"],
@@ -106,7 +111,7 @@ class MCPServer:
                 return {"content": content, "isError": False}
             if name == "step":
                 with redirect_stdout(sys.stderr):
-                    result = self.episode.step(arguments.get("actions"))
+                    result = self.episode.step(arguments.get("actions"), person_box=arguments.get("person_box"))
                 return {
                     "content": [{"type": "text", "text":
                                  json.dumps(result, ensure_ascii=False)}],

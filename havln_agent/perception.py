@@ -131,6 +131,33 @@ class Geometry:
         return dict(x_right=x, z_forward=float(np.median(body_depth[np.isfinite(depth)])), frame='current_robot_camera',
                     source='rgb_box_depth_median', valid_fraction=float(valid.size / depth.size))
 
+    def person_pass_risk(self, box):
+        """Check the RGB-selected region against the next sweep with room for motion."""
+        cam = self.camera
+        left, top, right, bottom = box
+        roi = np.s_[int(top * cam.height):math.ceil(bottom * cam.height),
+                    int(left * cam.width):math.ceil(right * cam.width)]
+        valid = self.valid[roi]
+        min_points = max(6, int(cam.width * cam.height * 0.0003))
+        midpoint = (left + right) / 2
+        side = "left" if midpoint < 0.4 else "right" if midpoint > 0.6 else "center"
+        if min(valid.shape) < 2 or np.count_nonzero(valid) < max(min_points, valid.size / 2):
+            return dict(region=side, reason="missing_depth")
+        x, z = self.x[roi], self.z[roi]
+        gap = np.hypot(x, np.maximum(0., z - cam.forward_step)) - cam.robot_radius
+        close = self.obstacles[roi] & (z > 0) & (gap <= min(cam.forward_step, 2 * cam.robot_radius))
+        rows, cols = np.nonzero(close)
+        if rows.size < min_points or np.unique(rows).size < 2 or np.unique(cols).size < 2:
+            return None
+        overlap = close & (gap <= 0)
+        ys, xs = np.nonzero(overlap)
+        intrudes = ys.size >= min_points and np.unique(ys).size >= 2 and np.unique(xs).size >= 2
+        # Use the points triggering the check rather than the center of a wide RGB box.
+        lateral = np.median(x[overlap if intrudes else close])
+        side = "center" if abs(lateral) < 0.25 * cam.robot_radius else "left" if lateral < 0 else "right"
+        return dict(region=side, reason="body_overlap" if intrudes else "passing_margin",
+                    swept_clearance_m=round(float(np.min(gap[close])), 3))
+
     def diagnose(self, angle, limit, obstacles=None):
         cam = self.camera
         radius = cam.robot_radius + self.margin
@@ -297,6 +324,54 @@ class Geometry:
                     check_mode='fast_live_depth_body_sweep',
                     diagnostic_tool='inspect_geometry' if state != 'EXECUTABLE' else None)
 
+    def opening_alignment(self):
+        """Look several steps ahead for two facing depth edges around the current path."""
+        if self.pitch_deg != 0:
+            return None
+        cam = self.camera
+        step, radius = cam.forward_step, cam.robot_radius
+        near = (self.obstacles & (self.height > cam.max_step_height + 0.03)
+                & (self.z > step + radius) & (self.z <= 5 * step)
+                & (np.abs(self.x) <= 4 * radius + step))
+        if not near.any():
+            return None
+        jumps = np.diff(self.z, axis=1)
+        left = near[:, :-1] & (self.x[:, :-1] < 0) & (jumps > 2 * step)
+        right = near[:, 1:] & (self.x[:, 1:] > 0) & (jumps < -2 * step)
+        rows = np.flatnonzero(left.any(axis=1) & right.any(axis=1))
+        support = max(3, int(cam.height * 0.06))
+        if rows.size < support:
+            return None
+        # Pick the innermost opposing edges on each common scanline.
+        lc = left.shape[1] - 1 - np.argmax(left[rows, ::-1], axis=1)
+        rc = 1 + np.argmax(right[rows], axis=1)
+        lx, rx = self.x[rows, lc], self.x[rows, rc]
+        lz, rz = self.z[rows, lc], self.z[rows, rc]
+        center_depth = self.z[rows, (lc + rc) // 2]
+        width = rx - lx
+        paired = ((width > 2 * radius) & (width < 4 * step)
+                  & (np.abs(lz - rz) < width) & (center_depth > np.maximum(lz, rz) + step))
+        if np.count_nonzero(paired) < support:
+            return None
+        edges = np.column_stack((lx, rx, lz, rz))
+        median = np.median(edges[paired], axis=0)
+        # Disconnected scraps of furniture at different ranges cannot define a doorway.
+        consistent = paired & (np.max(np.abs(edges - median), axis=1) <= radius / 2)
+        support_rows = rows[consistent]
+        if not any(len(run) >= support for run in np.split(support_rows, np.flatnonzero(np.diff(support_rows) > 1) + 1)):
+            return None
+        lx, rx, lz, rz = np.median(edges[consistent], axis=0)
+        left_gap, right_gap = -lx - radius, rx - radius
+        angle = math.degrees(math.atan2(rz - lz, rx - lx))
+        if min(left_gap, right_gap) >= 0.8 * radius and abs(angle) <= cam.turn_angle:
+            return None
+        tight = min(left_gap, right_gap)
+        off_center = tight <= 0.4 * radius and abs(left_gap - right_gap) >= radius
+        must_align = tight <= 0 or off_center or (tight <= 0.8 * radius and abs(angle) > cam.turn_angle)
+        return dict(action="realign" if must_align else "review_one_step",
+                    range_m=round(float(min(lz, rz)), 2), normal_right_deg=round(-angle),
+                    left_gap_m=round(float(left_gap), 2), right_gap_m=round(float(right_gap), 2))
+
     def occluded_side(self):
         """Find a near flank whose inward edge opens onto a much farther surface."""
         if self.pitch_deg != 0:
@@ -318,6 +393,21 @@ class Geometry:
                     rows.astype(int), np.ones(min_rows, dtype=int), mode="valid") == min_rows):
                 sides.append(side)
         return "both" if len(sides) == 2 else next(iter(sides), None)
+
+    def clipped_occluded_flanks(self, edge):
+        """Which detected flanks extend below the level image near the next footprint?"""
+        cam = self.camera
+        flanks = set()
+        for side in ("left", "right"):
+            if edge not in (side, "both"):
+                continue
+            x = self.x[-2:] * (-1 if side == "left" else 1)
+            near = (self.obstacles[-2:] & (self.height[-2:] > cam.max_step_height + 0.03)
+                    & (x > cam.robot_radius) & (x <= 2 * cam.robot_radius)
+                    & (self.z[-2:] > 0) & (self.z[-2:] <= 2 * cam.forward_step + cam.robot_radius))
+            if np.count_nonzero(near.all(axis=0)) >= max(2, int(cam.width * 0.012)):
+                flanks.add(side)
+        return flanks
 
     def unresolved_tight_side(self, risk, low_view):
         """Check missing rays on the tight side at the patch and at the step endpoint."""
@@ -394,7 +484,7 @@ class Geometry:
         return bool(columns.size >= width and np.any(
             np.convolve(columns.astype(int), np.ones(width, dtype=int), mode="valid") == width))
 
-    def low_view_covers_step(self):
+    def low_view_covers_step(self, flank=None):
         """Do measured rays reach below the level view across the next footprint?"""
         cam = self.camera
         if self.pitch_deg >= 0 or cam.forward_step <= cam.camera_z:
@@ -409,12 +499,31 @@ class Geometry:
         level_bottom = cam.camera_height - (cam.forward_step - cam.camera_z) * cam.height / (2 * self.fx)
         band = (depth > 0) & (h > cam.max_step_height + 0.03) & (h < level_bottom)
         reached = self.valid & (self.depth >= depth)
+        if flank is not None:
+            outward = -x if flank == "left" else x
+            shoulder = band & (outward >= 0.5 * cam.robot_radius) & (outward <= cam.robot_radius)
+            count = np.count_nonzero(shoulder)
+            return count >= 2 and np.count_nonzero(reached & shoulder) >= 0.9 * count
         for lo, hi in ((-cam.robot_radius, 0), (0, cam.robot_radius)):
             side = band & (x >= lo) & (x < hi)
             count = np.count_nonzero(side)
             if count < 2 or 2 * np.count_nonzero(reached & side) < count:
                 return False
         return True
+
+    def flank_narrows(self, flank):
+        """Does the measured flank turn inward along the next straight step?"""
+        cam = self.camera
+        outward = -self.x if flank == "left" else self.x
+        mask = (self.obstacles & (self.height > cam.max_step_height + 0.03)
+                & (outward > 0) & (outward <= 2 * cam.robot_radius) & (self.z > 0))
+        half_step = cam.forward_step / 2
+        near = outward[mask & (self.z < half_step)]
+        ahead = outward[mask & (self.z >= half_step) & (self.z <= cam.forward_step + cam.robot_radius)]
+        min_points = max(6, int(cam.width * cam.height * 0.0003))
+        if min(near.size, ahead.size) < min_points:
+            return False
+        return np.percentile(near, 5) - np.percentile(ahead, 5) > min(0.02, 0.2 * cam.robot_radius)
 
     def forward_body_risk(self, *, next_step_only=False, below_level_only=False):
         """Predict contact or a close pass during the next straight action.

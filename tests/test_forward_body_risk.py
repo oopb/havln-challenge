@@ -83,7 +83,21 @@ class ForwardBodyRiskTests(unittest.TestCase):
         depth = np.full((256, 256), 0.4, dtype=np.float32)
         self.assertTrue(Geometry(observed(depth, -30), camera(), 0).low_view_covers_step())
         depth[:, :128] = 0
-        self.assertFalse(Geometry(observed(depth, -30), camera(), 0).low_view_covers_step())
+        partial = Geometry(observed(depth, -30), camera(), 0)
+        self.assertFalse(partial.low_view_covers_step())
+        self.assertFalse(partial.low_view_covers_step("left"))
+        self.assertTrue(partial.low_view_covers_step("right"))
+
+    def test_low_depth_distinguishes_parallel_wall_from_inward_flank(self):
+        cam = camera()
+        open_depth = np.full((cam.height, cam.width), 0.4)
+        rays = Geometry(observed(open_depth, -30), cam, 0)
+        for slope in (0., 0.3):
+            divisor = slope * rays.ray_forward - rays.ray_x
+            surface = np.divide(0.18, divisor, out=np.full_like(divisor, np.inf), where=divisor > 0)
+            wall = np.minimum(open_depth, surface / cam.max_depth)
+            for side, depth in (("left", wall), ("right", np.fliplr(wall))):
+                self.assertEqual(Geometry(observed(depth, -30), cam, 0).flank_narrows(side), slope > 0)
 
     def test_unknown_rays_must_intersect_same_side_at_obstacle_range(self):
         depth = np.full((256, 256), 0.4, dtype=np.float32)
@@ -106,6 +120,23 @@ class ForwardBodyRiskTests(unittest.TestCase):
                 self.assertEqual(g.unresolved_tight_side(risk, (-30, low)), expected)
                 low.fill(4.0)
                 self.assertIsNone(g.unresolved_tight_side(risk, (-30, low)))
+
+    def test_opening_alignment_sees_both_jambs_before_next_step_is_at_risk(self):
+        cam = camera()
+        frame = np.full((256, 256), 0.4)
+        frame[75:190, :118] = 0.08
+        frame[75:190, 182:] = 0.105
+        for side, depth in (("left", frame), ("right", np.fliplr(frame))):
+            geom = Geometry(observed(depth), cam, 0)
+            self.assertIsNone(geom.forward_body_risk())
+            alignment = geom.opening_alignment()
+            self.assertEqual(alignment["action"], "realign")
+            self.assertLess(alignment[side + "_gap_m"], 0)
+            self.assertGreater(alignment["range_m"], 2 * cam.forward_step)
+        frame[75:190, :118] = 0.4
+        self.assertIsNone(Geometry(observed(frame), cam, 0).opening_alignment())
+        frame[75:190, :73] = 0.105  # centered, parallel approach
+        self.assertIsNone(Geometry(observed(frame), cam, 0).opening_alignment())
 
     def test_side_occlusion_requires_valid_depth_beyond_a_near_flank(self):
         depth = np.full((256, 256), 0.4, dtype=np.float32)

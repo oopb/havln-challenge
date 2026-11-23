@@ -177,6 +177,50 @@ def aggregate_episodes(rows, split):
     return metrics, episodes, cr_scope
 
 
+def capture_score_row(row, split):
+    """Score an unfinished attempt as unsuccessful at its last measured pose."""
+    complete = row.get('complete')
+    if type(complete) is not bool or (complete and row.get('action_log_matches') is False):
+        return None
+    if complete and type(row.get('success')) is not bool:
+        return None
+    ref = row.get('reference_collision_count')
+    if ref is None:
+        ref = published_reference_collision_count(split, row['episode_id'])
+    ne, hits = row.get('navigation_error_m'), row.get('collisions_count')
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in (ne, hits, ref)):
+        return None
+    return dict(episode_id=str(row['episode_id']), navigation_error_m=ne,
+                success=complete and row['success'], collisions_count=hits, reference_collision_count=ref)
+
+
+def observed_components(rows):
+    fields = {'NE_m_observed': 'navigation_error_m', 'arrival_success_rate_observed': 'success',
+              'raw_collisions_mean_observed': 'collisions_count', 'path_length_m_observed': 'path_length',
+              'simulator_steps_mean_observed': 'steps_taken'}
+    result = {}
+    for label, field in fields.items():
+        values = []
+        for row in rows:
+            value = row.get(field, row.get('final_metrics', {}).get(field))
+            if field == 'success' and row.get('complete') is False:
+                value = 0
+            if isinstance(value, (int, float)) and math.isfinite(value):
+                values.append(value)
+        result[label] = dict(value=sum(values) / len(values) if values else None, episodes=len(values))
+    return result
+
+
+def full_run_sr(scored, failed, requested):
+    """A confirmed failed attempt contributes zero even without a physics sample."""
+    sr = {str(i): 0 for i in failed}
+    for row in scored:
+        ident = str(row['episode_id'])
+        if ident not in sr:
+            sr[ident] = _episode_row(row)['SR']
+    return sum(sr.values()) / requested if requested and len(sr) == requested else None
+
+
 def _reports(data):
     if data is None:
         return {}
@@ -228,7 +272,11 @@ def summarize_split(split, run_ids, report=None, imported_from=None):
             observed_rows = []
         observed = {str(row['episode_id']): dict(row) for row in observed_rows
                     if isinstance(row, dict) and str(row.get('episode_id','')) in ids}
+        live = report.get('source') == 'actual_live_habitat_measurements'
+        failed = set(map(str, report.get('failed_episode_ids', ()))) & ids if live else set()
         for episode_id, row in observed.items():
+            if episode_id in failed:
+                row['complete'] = False
             if row.get('reference_collision_count') is None:
                 allowance = published_reference_collision_count(split, episode_id)
                 if allowance is not None:
@@ -250,58 +298,46 @@ def summarize_split(split, run_ids, report=None, imported_from=None):
             scored_rows = [r for r in report['episodes']
                            if isinstance(r, dict) and str(r.get('episode_id')) in ids]
         known_ids = {str(r.get('episode_id')) for r in scored_rows}
-        # Old diagnostic archives contain complete Habitat observations but
-        # were written before the public validation reference table was used.
-        # Reconstruct ONLY complete, genuine observed episodes. Never use
-        # Codex's final message, generated action summaries, or unknown test
-        # collision allowances to manufacture success.
+        if failed:
+            scored_rows = [dict(row, success=False) if str(row['episode_id']) in failed else row
+                           for row in scored_rows]
         reconstructed = 0
-        for episode_id, obs in observed.items():
-            if (report.get('source') != 'actual_live_habitat_measurements'
-                    or episode_id in known_ids
-                    or obs.get('complete') is not True):
-                continue
-            ref = obs.get('reference_collision_count')
-            if ref is None:
-                continue
-            if (type(obs.get('navigation_error_m')) not in (int, float)
-                    or type(obs.get('success')) is not bool
-                    or type(obs.get('collisions_count')) not in (int, float)):
-                continue
-            scored_rows.append(dict(
-                episode_id=episode_id,
-                navigation_error_m=obs['navigation_error_m'],
-                success=obs['success'],
-                collisions_count=obs['collisions_count'],
-                reference_collision_count=ref,
-            ))
-            reconstructed += 1
+        if live and observed:
+            base['components'] = observed_components(observed.values())
+            for episode_id, obs in observed.items():
+                if episode_id not in known_ids:
+                    row = capture_score_row(obs, split)
+                    if row is not None:
+                        scored_rows.append(row)
+                        reconstructed += 1
         if scored_rows:
             episode_metrics, rows, cr_scope = aggregate_episodes(scored_rows, split)
             per_episode = {r['episode_id']: r for r in rows}
             base['evaluated_episodes'] = len(rows)
         if reconstructed:
             base['reconstructed_from_observed_episodes'] = reconstructed
-            base['collision_reference_source'] = (
-                'published_validation_annotations')
             base['fully_scored_episodes'] = len(scored_rows)
             base['missing_or_partial'] = [
                 row for row in base['missing_or_partial']
                 if str(row.get('episode_id')) not in
                    {str(scored.get('episode_id')) for scored in scored_rows}
             ]
-        provided_metrics = _aggregate_metrics(report)
-        # A live-Habitat collector may contain an older partial aggregate.
-        # The complete, grounded reconstructed set takes precedence for its
-        # selected episodes, but not over independent imported scorer data.
-        if (report.get('source') == 'actual_live_habitat_measurements'
-                and len(scored_rows) == len(ids) and ids):
-            chosen = episode_metrics
+        if live:
+            requested = max(len(ids), report.get('requested_episodes') or 0)
+            base['fully_scored_episodes'] = len(scored_rows)
+            base['per_episode'] = per_episode
             provided_metrics = None
+            chosen = episode_metrics if len(scored_rows) == requested else None
+            if chosen is None:
+                failed.update(i for i, row in observed.items() if row.get('complete') is False)
+                sr = full_run_sr(scored_rows, failed, requested)
+                if sr is not None:
+                    base['available_run_metrics'] = {'SR': sr}
         else:
+            provided_metrics = _aggregate_metrics(report)
             chosen = provided_metrics or episode_metrics
         if chosen is None:
-            base['status'] = ('partial_metrics' if components or observed else 'missing_metrics')
+            base['status'] = ('partial_metrics' if components or observed or base.get('available_run_metrics') else 'missing_metrics')
             base['limitations'] = [
                 'Real Habitat measurements are available, but a composite Score '
                 'requires goal distance, navigation success, and reference-adjusted '
@@ -342,7 +378,7 @@ def summarize_split(split, run_ids, report=None, imported_from=None):
                 'Some recorded episodes are missing required scoring truth.')
         if reconstructed:
             result['limitations'].append(
-                'Published validation collision allowances were used to '
+                'Saved Habitat measurements were used to '
                 'reconstruct scores for old closed-loop Habitat captures.')
         result['limitations'].append(
             'Local reconstruction; only the CodaBench scorer determines official ranking.')

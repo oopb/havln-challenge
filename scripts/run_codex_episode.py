@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import shlex
 import signal
 import shutil
 from pathlib import Path
@@ -26,15 +27,17 @@ Issue one tool call at a time. Put TURN and LOOK actions in a separate step call
 
 Use RGB to identify landmarks, furniture, and people. Use current Depth to decide whether the robot's full width can clear its next straight step. Dark is near, bright is far, magenta=invalid. Check left and right clearance, the nearest corner, and the floor ahead. near_body_risk locates the obstacle. swept_clearance_m is the predicted gap to the moving body (negative means overlap). For tight_clearance, observe, then realign or take one straight step if the gap is usable. Missing or invalid Depth leaves the affected clearance unknown.
 
-On visibly open paths, favor longer MOVE_FORWARD batches. Before entering a narrow doorway, approaching stairs, or passing furniture or people, stop and check RGB-D. Turn in place, observe at the new heading, and request {"include_depth": true} if the needed Depth is missing. If forward_blocked_by_depth appears, or RGB-D shows an obstacle leaving too little room for the body, realign or take a wider route. Never squeeze through to test the gap, even without a warning. If forward_clearance_unknown appears, inspect the uncertain area from a useful view before advancing. If unverified_side persists after a low view, realign. At an occluded_side, advance at most one step if the visible gap fits the body, then observe again.
+On confirmed open straights, favor longer MOVE_FORWARD batches ending before turns, branches or counted landmarks. Before entering a narrow doorway, approaching stairs, or passing furniture or people, stop and check RGB-D. Turn in place, observe at the new heading, and request {"include_depth": true} if the needed Depth is missing. If forward_blocked_by_depth appears, or RGB-D shows an obstacle leaving too little room for the body, realign or take a wider route. Never squeeze through to test the gap, even without a warning. If forward_clearance_unknown appears, inspect the uncertain area from a useful view before advancing. If unverified_side persists after a low view, realign. At recent_tight_edge, recheck that flank in current RGB-D. At an occluded_side, advance at most one step if the visible gap fits the body, then observe again.
 
 If look_down_for_clearance appears or a nearby furniture base, door frame, or stair edge is unclear, LOOK_DOWN once and observe the low RGB-D view. Look down again only if it can reveal missing evidence. Restore pitch near 0 with matching LOOK_UP actions, then observe the level view before moving. For CHECK_LOW_CLEARANCE (margin_only), inspect from below or realign. Reuse low-view evidence only while the base stays in place facing the same direction. Every forward step or left/right turn invalidates it.
 
-Align with the passage centerline or parallel to the furniture edge. Do not cut diagonally across a doorway, narrow gap, or furniture corner. Leave side clearance and keep your heading until the whole body has cleared the corner or door frame. After clearing a rectangular table corner, turn about 90 degrees in place, observe, and follow the next edge straight. In tight areas, take one MOVE_FORWARD, then observe again. People can move between views. Keep a safe gap, leave their path clear, and keep moving when clear.
+While still several steps outside a doorway or furniture gap, move to a clear staging position facing its middle. Align with the passage centerline or parallel to the furniture edge. Check both sides in Depth before entry. Do not cut diagonally across a doorway, narrow gap, or furniture corner. Leave side clearance and keep your heading until the whole body has cleared the corner or door frame. After clearing a rectangular table corner, turn about 90 degrees in place, observe, and follow the next edge straight. In tight areas, take one MOVE_FORWARD, then observe again. People can move between views. When passing close, supply their person_box from current RGB. If limbs cross your next step or disappear at its near edge, choose a wider line. Keep a safe gap and keep moving when clear.
 
-Follow landmarks in order. Keep track of the last confirmed and next unverified landmark, including through detours. Interpret left/right at the place specified in the route. Search with short turn batches. If ROUTE_RECHECK appears, observe and verify that direction leads to the next landmark before moving. Use motion_hint and the action receipt after a stall. Do not repeatedly retry a stalled direction.
+Follow landmarks in order. Keep track of the last confirmed and next unverified landmark, including through detours. Interpret left/right at the place specified in the route. At a fork, use short turn batches to compare openings before entering. Count repeated landmarks from the specified end. Verify the approach direction and preceding landmark before accepting a lookalike sign, table or doorway. If the expected landmark fails to appear, return to the last confirmed junction. If ROUTE_RECHECK appears, observe and verify that direction leads to the next landmark before moving. Use motion_hint and the action receipt after a stall. Do not repeatedly retry a stalled direction.
 
 Before STOP, confirm the exact stopping place and that the last required route segment is complete. If asked to stop atop the final set of stairs, verify you have crossed that set and are on its top landing. An earlier landing is insufficient.
+
+While done is false, continue via tools. If blocked, seek another safe line or retrace to the last junction. If ending the attempt, execute STOP and wait for done=true before reporting the outcome.
 
 Use only current-episode evidence. Do not access shell, files, hidden simulator state, or reference trajectories.
 """
@@ -116,6 +119,14 @@ def build_command(args, final_message, system_prompt_file):
         # Actual system-level model instructions, not an ordinary user prompt.
         'model_instructions_file=' + json.dumps(str(system_prompt_file)),
     ]
+    # Pin only this inline, read-only handler for this invocation. Its code and
+    # the session flag hash must change together if the handler is edited.
+    guard = (Path(__file__).resolve().parents[1] / "havln_agent" / "codex_stop_guard.py").read_text()
+    hook = "python3 -I -c " + shlex.quote(guard)
+    overrides.extend([
+        "hooks.Stop=[{hooks=[{type='command',command=" + json.dumps(hook) + "}]}]",
+        'hooks.state={"/<session-flags>/config.toml:stop:0:0"={trusted_hash="sha256:246551354d4e64b23ea3aac6ad0d39772e1e047b0c94154fb34a9debda263648"}}',
+    ])
     command = [args.codex_bin]
     for override in overrides:
         command.extend(["-c", override])
@@ -383,6 +394,7 @@ def main():
                         if not args.batch_child else
                         {"status": "unavailable", "reason": "use batch-level quota snapshots"})
         with tempfile.TemporaryDirectory(prefix="havln-codex-session-") as workdir:
+            (Path(workdir) / "havln-events.jsonl").symlink_to(staged_dir / "codex_events.jsonl")
             with (staged_dir / "codex_events.jsonl").open("w", encoding="utf-8") as stdout, \
                  (staged_dir / "codex_stderr.log").open("w", encoding="utf-8") as stderr:
                 try:

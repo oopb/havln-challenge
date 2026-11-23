@@ -20,6 +20,7 @@ from PIL import Image
 from .pillow_compat import RESAMPLING
 
 from .perception import depth_image_url
+from .simulator_evaluation import interrupted_capture
 from .competition_scoring import official_formula, summarize_run
 
 _SAFE = re.compile(r'^[A-Za-z0-9_.-]+$')
@@ -482,7 +483,32 @@ def _load_scoring_report(source, metrics_path=None):
     report = _read_json(raw)
     if not isinstance(report, dict):
         raise ValueError('Metrics file must contain a valid JSON object')
+    if metrics_path is None and report.get('source') == 'actual_live_habitat_measurements':
+        for split, entry in report.get('splits', {}).items():
+            rows = entry.setdefault('observed_episodes', [])
+            observed_ids = {str(r.get('episode_id')) for r in rows}
+            for missing in entry.get('missing_or_partial', []):
+                ident = str(missing.get('episode_id'))
+                if ident in observed_ids or missing.get('reason') not in ('missing_capture', 'invalid_capture'):
+                    continue
+                episode = split + '-' + ident
+                if episode in source.episodes():
+                    row = _saved_capture(source, split, ident)
+                    if row:
+                        rows.append(row)
+                        observed_ids.add(ident)
     return report, source_name
+
+
+def _saved_capture(source, split, ident):
+    episode = split + '-' + ident
+    row = source.json(episode, 'simulator_metrics.json')
+    if not row:
+        row = interrupted_capture(source.trace(episode, 'simulator_metrics.jsonl'), split, ident)
+    if (isinstance(row, dict) and row.get('capture') == 'live_habitat_measurements'
+            and row.get('episode_id') == ident and row.get('split') == split):
+        return row
+    return None
 
 
 def _capture_only_scoring_report(source, episodes):
@@ -496,13 +522,10 @@ def _capture_only_scoring_report(source, episodes):
         split = _split_for_episode(episode)
         if split is None:
             continue
-        row = source.json(episode, 'simulator_metrics.json')
         ident = episode[len(split) + 1:]
-        if (row.get('capture') != 'live_habitat_measurements'
-                or row.get('episode_id') != ident
-                or row.get('split') != split):
-            continue
-        grouped.setdefault(split, []).append(row)
+        row = _saved_capture(source, split, ident)
+        if row:
+            grouped.setdefault(split, []).append(row)
     if not grouped:
         return None
     return dict(
@@ -535,6 +558,18 @@ def serve(source_path, host='127.0.0.1', port=8765, metrics_path=None):
         if split:
             # Episode id in traces is split-episode_id, preserve entire suffix.
             grouped.setdefault(split, []).append(episode_id[len(split)+1:])
+    plan = _read_json(source.read('batch_plan.json'), {})
+    if plan.get('architecture') == 'codex_batch_v1' and isinstance(plan.get('selected_episode_ids'), list):
+        split = plan.get('split')
+        grouped[split] = [str(i) for i in plan['selected_episode_ids']]
+        if report and report.get('source') == 'actual_live_habitat_measurements':
+            entry = report.get('splits', {}).get(split)
+            if entry is not None:
+                entry['requested_episodes'] = len(grouped[split])
+                status = _read_json(source.read('batch_status.json'), {})
+                if status.get('split') == split:
+                    entry['failed_episode_ids'] = [str(e['episode_id']) for e in status.get('episodes', [])
+                                                   if e.get('completed') is False]
     scoring = summarize_run(grouped, report, source_name)
     cache = {}
     assets = Path(__file__).resolve().parents[1] / 'replay_ui'

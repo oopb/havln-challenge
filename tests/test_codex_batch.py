@@ -40,6 +40,24 @@ class CodexBatchTests(unittest.TestCase):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(json.dumps(data) + "\n", encoding="utf-8")
 
+    def test_explicit_ids_preserve_order_and_validate_against_split(self):
+        ids = [109, 489, 710]
+        self.assertEqual(select_ids(ids, episode_ids=[710, 109]), [710, 109])
+        self.assertEqual(select_ids(ids, episode_ids=[489]), [489])
+        self.assertEqual(select_ids(ids), [109])
+        for requested, message in (([109, 109], "duplicate"), ([0], "positive"),
+                                   ([], "positive"), ([110, 490], "110, 490")):
+            with self.subTest(requested=requested), self.assertRaisesRegex(ValueError, message):
+                select_ids(ids, episode_ids=requested)
+
+    def test_conflicting_modes_fail_before_preflight(self):
+        with patch("scripts.run_codex_batch.preflight") as preflight:
+            for other in (["--random-episodes"], ["--episode-start", "1"], ["--episode-limit", "1"]):
+                with self.subTest(other=other), self.assertRaises(SystemExit) as error:
+                    main(["--output-dir", "/workspace/check", "--episode-ids", "109"] + other)
+                self.assertEqual(error.exception.code, 2)
+            preflight.assert_not_called()
+
     def test_aggregate_keeps_episodes_isolated_and_partial_export_safe(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -127,7 +145,7 @@ class CodexBatchTests(unittest.TestCase):
              patch("scripts.run_codex_batch.archive_codex_run") as archive, \
              patch("scripts.run_codex_batch.read_rate_limits",
                    return_value={"status": "unavailable"}), \
-             patch("scripts.run_codex_batch.copy_json"), \
+             patch("scripts.run_codex_batch.copy_json") as save, \
              patch("scripts.run_codex_batch.run_batch",
                    return_value={"4": {"returncode": 0}}) as batch, \
              patch("scripts.run_codex_batch._docker",
@@ -145,6 +163,18 @@ class CodexBatchTests(unittest.TestCase):
             reserve.assert_called_once()
             batch.assert_called_once()
             self.assertEqual(batch.call_args.args[0].batch, 64)
+            self.assertEqual(save.call_args_list[0].args[2]["selection_mode"], "sequential")
+            save.reset_mock()
+            only = ["--output-dir", "/workspace/agent-runs/only-ids", "--phase", "phase1",
+                    "--split", "val_unseen", "--episode-ids", "17", "4", "--seed", "68",
+                    "--no-auto-archive"]
+            self.assertEqual(main(only), 0)
+            self.assertEqual(batch.call_args.args[1:3], ("val_unseen", [17, 4]))
+            plan = save.call_args_list[0].args[2]
+            self.assertEqual(plan["selection_mode"], "explicit")
+            self.assertEqual(plan["selected_episode_ids"], [17, 4])
+            self.assertIsNone(plan["episode_start"])
+            self.assertEqual(plan["episode_limit"], 2)
             archive.assert_not_called()
 
     def test_zip_dedup_and_replay_resolve_all_original_observation_ids(self):

@@ -62,6 +62,24 @@ class MetricCaptureTests(unittest.TestCase):
             self.assertGreater(entry["calculated_score"], 0)
             self.assertTrue((root / "run" / "score_metrics.json").is_file())
 
+    def test_interrupted_worker_is_scored_from_its_last_written_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace = root / "traces" / "val_seen-1"
+            trace.mkdir(parents=True)
+            cap = SimulatorMetricCapture(trace, "1", "val_seen", root)
+            cap.reset(DummyEnv())
+            cap.action("MOVE_FORWARD", {"distance_to_goal": 1.5, "success": 1,
+                       "collisions": {"count": 2}}, DummyEnv())
+            with cap.path.open("a") as f:
+                f.write('{"phase":')  # worker killed during append
+            entry = publish_run_metrics(root, {"val_seen": ["1"]})["splits"]["val_seen"]
+            self.assertEqual(entry["captured_complete"], 0)
+            self.assertEqual(entry["fully_scored_episodes"], 1)
+            self.assertEqual(entry["metrics"]["SR"], 0)
+            self.assertEqual(entry["metrics"]["NE"], 1.5)
+            self.assertEqual(entry["components"]["raw_collisions_mean_observed"]["value"], 2)
+
     def test_public_validation_allowances_work_without_tools_mount(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_root = Path(tmp) / 'only_har2r'
@@ -105,10 +123,21 @@ class MetricCaptureTests(unittest.TestCase):
                 "collisions": {"count": 0}}, DummyEnv())
             result = capture.finish(False, ["MOVE_FORWARD"])
             self.assertFalse(result["complete"])
-            self.assertNotIn("score_episode", result)
+            self.assertFalse(result["score_episode"]["success"])
             report = publish_run_metrics(root, {"val_unseen": ["9", "10"]})
-            self.assertEqual(report["splits"]["val_unseen"]["fully_scored_episodes"], 0)
-            self.assertEqual(len(report["splits"]["val_unseen"]["missing_or_partial"]), 2)
+            self.assertEqual(report["splits"]["val_unseen"]["fully_scored_episodes"], 1)
+            self.assertNotIn("calculated_score", report["splits"]["val_unseen"])
+            self.assertEqual(len(report["splits"]["val_unseen"]["missing_or_partial"]), 1)
+            # A worker that failed before reset still counts in SR. Its
+            # unmeasured terminal distance and collisions cannot be inferred.
+            confirmed = publish_run_metrics(root, {"val_unseen": ["9", "10"]},
+                                            {"val_unseen": ["10"]})
+            entry = confirmed["splits"]["val_unseen"]
+            self.assertEqual(entry["available_run_metrics"], {"SR": 0})
+            self.assertEqual(entry["components"]["NE_m_observed"]["episodes"], 1)
+            self.assertNotIn("calculated_score", entry)
+            replay = summarize_run({"val_unseen": ["9", "10"]}, confirmed)
+            self.assertEqual(replay["by_split"]["val_unseen"]["available_run_metrics"], {"SR": 0})
 
     def test_real_collector_output_is_readable_by_replay_score(self):
         # Regression: collector used calculated_metrics but Replay required metrics,

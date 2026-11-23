@@ -16,15 +16,30 @@ from .simulator_evaluation import publish_run_metrics
 PHASE2_EPISODES = 3408
 
 
-def select_ids(ids, episode_start, episode_limit, random_episodes=False, seed=0):
+def select_ids(ids, episode_start=None, episode_limit=None, random_episodes=False, seed=0,
+               *, episode_ids=None):
     """Select unique *original* dataset IDs, not zero-based dataset offsets."""
+    available = sorted(int(n) for n in ids)
+    if len(available) != len(set(available)):
+        raise ValueError("Dataset contains duplicate episode IDs")
+    if episode_ids is not None:
+        if random_episodes or episode_start is not None or episode_limit is not None:
+            raise ValueError("--episode-ids cannot be combined with range or random selection")
+        if not episode_ids or any(type(n) is not int or n < 1 for n in episode_ids):
+            raise ValueError("--episode-ids requires positive original dataset IDs")
+        if len(set(episode_ids)) != len(episode_ids):
+            raise ValueError("--episode-ids contains duplicate IDs")
+        missing = sorted(set(episode_ids).difference(available))
+        if missing:
+            raise ValueError("Episode IDs absent from the selected split: " + ", ".join(map(str, missing)))
+        return list(episode_ids)
+    episode_start = 1 if episode_start is None else episode_start
+    episode_limit = 1 if episode_limit is None else episode_limit
     if type(episode_start) is not int or episode_start < 1:
         raise ValueError("episode-start must be a positive original ID")
     if type(episode_limit) is not int or episode_limit < 1:
         raise ValueError("episode-limit must be a positive integer")
-    available = sorted(set(int(n) for n in ids if int(n) >= episode_start))
-    if len(available) != len([n for n in ids if int(n) >= episode_start]):
-        raise ValueError("Dataset contains duplicate episode IDs")
+    available = [n for n in available if n >= episode_start]
     if episode_limit > len(available):
         raise ValueError("Requested episodes exceed available IDs from episode-start")
     if random_episodes:
@@ -146,7 +161,8 @@ def aggregate(root):
             "format_version": 1, "split": split, "episodes": rows,
             "selected_ids": expected, "partial": not all_valid,
             "not_an_official_submission": True})
-    measured = publish_run_metrics(root, {split: expected})
+    failed_ids = [e["episode_id"] for e in episodes if not e["completed"]]
+    measured = publish_run_metrics(root, {split: expected}, {split: failed_ids})
     summary["simulator_metrics"] = dict(
         fully_scored=measured["splits"][split]["fully_scored_episodes"],
         captured_complete=measured["splits"][split]["captured_complete"],

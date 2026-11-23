@@ -321,11 +321,23 @@ python scripts/run_codex_batch.py \\
   --output-dir /workspace/agent-runs/codex-p2-random20
 ```
 
-`--episode-start` is an **inclusive original dataset ID**, not a
-0-based row number. Without `--random-episodes`, the runner selects the
-next `--episode-limit` original IDs sequentially. Random mode samples
-without replacement, records the chosen IDs in `batch_plan.json`, and
-uses `--seed` for reproducibility. By default the number of processes
+To retest specific validation episodes, list their original IDs separated by spaces:
+
+```bash
+python scripts/run_codex_batch.py \
+  --phase phase1 --split val_seen --episode-ids 489 109 513 710 \
+  --seed 68 --batch 4 --gpu-ids 0 --max-steps 180 \
+  --model gpt-6.2-sol --reasoning-effort low --no-auto-archive \
+  --output-dir /workspace/agent-runs/codex-p1-targeted-1
+```
+
+All three modes record their exact IDs in `batch_plan.json`. Sequential
+selection starts at the inclusive original dataset ID `--episode-start`
+and takes the next `--episode-limit` available IDs. Random selection samples
+that range without replacement using `--seed`. Explicit selection validates
+every ID against the chosen split and keeps the supplied order in the plan.
+Use `--episode-ids` on its own without the start, limit, or random flags.
+In explicit mode `--seed` still sets the Habitat seed. By default the number of processes
 per GPU is `--batch 1`. `--gpu-ids 0 1` uses both GPUs with up to
 `batch * gpu_count` independent Codex sessions. The model and reasoning
 effort remain configurable; the single-episode defaults are unchanged.

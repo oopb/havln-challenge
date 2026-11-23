@@ -137,20 +137,22 @@ class ReportTests(unittest.TestCase):
         self.assertFalse(result['authoritative'])
         self.assertFalse(result['missing_or_partial'])
 
-    def test_reconstruct_only_complete_real_habitat_captures(self):
+    def test_failed_capture_contributes_distance_and_collisions_to_full_score(self):
         rows = [
             dict(episode_id='571', complete=True,
                  navigation_error_m=0.4, success=True, collisions_count=1),
-            dict(episode_id='729', complete=False,
-                 navigation_error_m=3.5, success=False, collisions_count=1),
+            dict(episode_id='729', complete=False, action_log_matches=False,
+                 navigation_error_m=3.5, success=True, collisions_count=1),
         ]
         report = dict(source='actual_live_habitat_measurements',
                       observed_episodes=rows)
         result = summarize_split('val_seen', ['571', '729'], report)
         self.assertEqual(result['status'], 'scored')
-        self.assertEqual(result['evaluated_episodes'], 1)
+        self.assertEqual(result['evaluated_episodes'], 2)
+        self.assertAlmostEqual(result['metrics']['NE'], 1.95)
         self.assertEqual(result['per_episode']['571']['TCR'], 1)
-        self.assertNotIn('729', result['per_episode'])
+        self.assertEqual(result['per_episode']['729']['SR'], 0)
+        self.assertEqual(result['per_episode']['729']['TCR'], 1)
         self.assertIsNone(summarize_split('test', ['571'], report)['score'])
         untrusted = dict(report, source='some_model_summary')
         self.assertIsNone(
