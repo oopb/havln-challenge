@@ -108,7 +108,7 @@ def load_config(path, model_mode=None):
                          '; use configs/agent.env.example and docker exec --env-file.')
     roles = ('navigation_agent', 'visual_perception')
     base = set(roles) | {'runtime'}
-    allowed = base | {'hybrid', 'local_control'}
+    allowed = base | {'hybrid', 'local_control', 'spatial_map'}
     if not isinstance(config, dict) or not base <= set(config) or not set(config) <= allowed:
         raise ValueError('Expected navigation_agent, visual_perception and runtime sections')
     for role in roles:

@@ -207,6 +207,7 @@ only asks Codex to call `observe()`. Each `observe()` returns RGB and a
 short metadata text block, with optional Depth and `front_obstacle_m`; it
 does **not** repeat the route. `step()` accepts only an action list and
 returns a short text receipt without any image.
+Replay shows simulator collisions and post-action distance on the atomic-action timeline when recorded.
 Codex manages the continuous model context internally: the CLI event log
 does not record the complete hidden per-model-call system/developer
 message envelopes.
@@ -337,10 +338,13 @@ and takes the next `--episode-limit` available IDs. Random selection samples
 that range without replacement using `--seed`. Explicit selection validates
 every ID against the chosen split and keeps the supplied order in the plan.
 Use `--episode-ids` on its own without the start, limit, or random flags.
-In explicit mode `--seed` still sets the Habitat seed. By default the number of processes
-per GPU is `--batch 1`. `--gpu-ids 0 1` uses both GPUs with up to
-`batch * gpu_count` independent Codex sessions. The model and reasoning
-effort remain configurable; the single-episode defaults are unchanged.
+In explicit mode `--seed` still sets the Habitat seed. The default is
+`--batch 1` process per GPU. For active or passive mapping the scheduler
+takes the smaller of `--batch` and `--spatial-workers-per-gpu` (default 8).
+For example, 64 selected episodes and `--batch 64 --gpu-ids 0 --spatial-mode active`
+start up to eight independent Codex/Habitat sessions at once. Each available
+slot takes the next episode. Its wall-time budget starts when Codex launches.
+`batch_plan.json` records requested and effective per-GPU concurrency.
 
 Use `--preflight` to verify Codex login, Docker, dataset IDs and selected
 samples without starting model inference or creating output. Every run must
@@ -440,3 +444,151 @@ protect correctness without adding a new navigation heuristic:
 - Keep independent Habitat metric capture and Replay Studio scoring/reporting.
   These are offline diagnostics and never enter the navigation agent's
   observation or tool protocol.
+
+### RGB-D spatial memory
+
+On the host use base Python for the launcher and Replay Studio. The mapper runs
+inside the existing Habitat container. `off` (default) preserves the released
+controller. `baseline` runs its image-only motion feedback, excluding the
+legacy simulator pose reads. `passive` uses that same navigation path and
+records maps. `active` also exposes short event-driven summaries and three
+read-only geometry tools. Existing observe RGB and display Depth stay enabled.
+The paid three-arm comparison should use the same episode, model, seed, and
+budget for baseline, passive and active. Use off as a separate legacy reference.
+
+The online mapper and offline replay default native CPU thread pools to one
+thread per library per process before importing OpenCV, BLAS, or Open3D.
+Explicit container environment settings take precedence. Hybrid RGB-D
+registration uses the configured device. The local `spatial.jsonl` records
+`rgbd_vo_ms` (preprocessing and registration), `fusion_ms` (grid integration),
+and `update_ms` (whole mapper call). An identical adjacent calibrated RGB-D
+view can reuse a previously registered pose. The first-frame origin alone
+does not qualify.
+
+The optional dependencies belong in a container-local venv. To recreate it on
+a **fresh** copy of the project's Python 3.8 / NumPy 1.23.5 image:
+
+```bash
+docker exec havln-cma python -m venv --system-site-packages /opt/havln-spatial
+docker exec havln-cma /opt/havln-spatial/bin/python -m pip install 'numpy==1.23.5' 'open3d==0.19.0'
+docker exec havln-cma /opt/havln-spatial/bin/python -c 'import open3d as o, habitat; print(o.__version__, habitat.__version__, o.core.cuda.device_count())'
+```
+
+Only the two mapping modes use this venv. All parameters are in
+`configs/agent.yaml` under `spatial_map`. Device `auto` selects the task GPU
+if Open3D supports CUDA. Each record reports the device actually selected.
+The input is the original calibrated, co-located sensor pair, before any PNG
+contrast mapping. Positive query bearings point to the right. The first camera
+frame defines the optical axes. The map uses right/forward horizontal axes and
+positive-up heights in metres. Absolute heading and global loop closure are
+unavailable. ORB matches and depth-checked PnP initialize Open3D's tensor
+multi-scale Hybrid estimator. Only geometrically verified estimates fuse into
+the rolling grid. `DEGRADED` and `LOST` leave the current body pose and motion
+unknown. An optical-strip depth return during loss is still in the camera frame.
+
+A support patch and visible depth rays at several body heights are required to
+clear a cell. Log odds saturate at ±4. Foreground depth changes after camera
+motion compensation mark short-lived suspected moving obstacles. A standing
+person still occupies space. The grid cannot establish semantic human identity.
+Observed free distance is the continuous verified prefix across the robot's
+width. It may be zero while the next visible obstacle is metres away because
+the camera cannot see the floor beside its base. Terrain and landing labels
+are local evidence with thresholds, never an automatic forward authorization.
+
+```bash
+cd /home/cc/ccx/havln-challenge
+docker exec -w /toolkit -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 havln-cma \
+  /opt/havln-spatial/bin/python -m pytest -q -p no:cacheprovider tests/test_rgbd_map.py
+
+# Read-only replay of canonical observations, including independent offline
+# comparison with recorded simulator positions after all mapping has finished.
+run="spatial-replay-$(date +%Y%m%d-%H%M%S)"
+docker exec -w /toolkit -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 havln-cma \
+  /opt/havln-spatial/bin/python scripts/replay_spatial_map.py \
+  /workspace/agent-runs/codex-p1-r64-4/traces/val_seen-452 \
+  --output-dir "/workspace/agent-runs/$run"
+# Both runs share the same mounted agent-runs directory. Relative references
+# resolve on the host as well as in Docker.
+python scripts/serve_agent_replay.py --output-dir "../havln-workspace/agent-runs/$run"
+
+# User-run live comparison. Each arm opens a fresh Codex session and uses quota.
+stamp=$(date +%Y%m%d-%H%M%S)
+for mode in baseline passive active; do
+  python scripts/run_codex_episode.py --phase phase1 --split val_seen --episode-id 57 \
+    --max-steps 128 --seed 0 --gpu-id 0 --model gpt-6.2-sol --reasoning-effort low \
+    --spatial-mode "$mode" --output-dir "/workspace/agent-runs/spatial-$stamp-$mode" || break
+done
+python scripts/serve_agent_replay.py --output-dir "../havln-workspace/agent-runs/spatial-$stamp-active"
+```
+
+`spatial.jsonl` records estimates and failures for each canonical observation.
+The replay raster uses zlib-compressed label changes and one checkpoint every
+32 observations. An action displays the map at its recorded post-frame.
+Queries do not capture another view. `tools.jsonl` keeps the exact summary and
+query response metadata. RGB, Depth and BEV bytes are reconstructed locally for
+display. Diagnostics report update latency, resident array bytes and process peak
+RSS (which includes Habitat). Dynamic decay uses observation capture times.
+Older NPZs lack these times, so offline replay labels its one-second observation
+clock. Use live `codex_usage.json` and independent `simulator_metrics.json` for
+token and outcome comparisons. An offline overlay inherits the recorded actions
+and model calls, so these original metrics cannot measure a map's policy impact.
+
+After your runs, compare all three simulator receipts and billed-token usage
+records with the same report command. An offline overlay additionally reports
+the projected byte length of observe summaries on the original call schedule.
+The CLI usage receipt does not supply a per-episode dollar charge.
+
+```bash
+python scripts/report_spatial_runs.py ../havln-workspace/agent-runs/spatial-"$stamp"-{baseline,passive,active}/traces/val_seen-57
+```
+
+The terrain query reports the distance interval backed by observed ground and
+the elevation change over that interval. During tracked ascent/descent it can
+also report recent vertical base movement. A level patch ahead can occur on a
+stair tread. A possible landing needs preceding descent, a tracked level
+traverse and repeated observations of the ground.
+
+### Reading and validating the BEV
+
+The raw raster uses a 5 cm cell. Dark grey means unknown, pale means observed
+free, orange means an occupied cell (current measured hit or accumulated static
+evidence), and pink means suspected motion. Blue is the registered path. Violet
+marks a path cell with static occupancy. The yellow dot and line give the current
+body centre and heading. Positive relative query angles point to the robot's
+right. The origin and axes remain fixed to the first upright view as the window
+rolls. Each new archive also records the registered optical pose, map agreement
+counts, and a compressed per-observation evidence layer. The Replay Studio
+selector displays metric depth, measured point returns, classified evidence,
+changes since the previous observation, and swept clearance. Older archives
+retain their original raster encoding.
+
+In `query_local_map`, `step_state` evaluates the next 0.25 m, while `state`
+covers the requested distance. `free_m` stops at the first unsupported cell
+or risk. `obstacle_m` measures from the body centre to the nearest occupied
+cell surface in the swept corridor. `obstacle_source` distinguishes current
+view and retained history. `sweep_contact_m` measures body-centre travel up to
+first contact with a risk, including a measured height edge. The width is a
+lower bound on the observed free span over the confirmed prefix, capped at 3 m.
+The 0.10 m radius and 1.50 m height approximate the upstream NavMesh agent.
+The independent 0.02 m margin is advisory. Clearance only affects the query
+and diagnostic view. `map_consistency` compares overlapping trusted evidence,
+and local conflicts are highlighted in yellow on the difference view.
+
+Reproduce the three saved RGB-D trajectories on the existing GPU container
+from the repository root. The destination must be fresh for each episode.
+
+```bash
+run="bev-verify-$(date +%Y%m%d-%H%M%S)"
+for id in 57 452 541; do
+  docker exec -w /toolkit -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 havln-cma \
+    /opt/havln-spatial/bin/python scripts/replay_spatial_map.py \
+    "/workspace/agent-runs/codex-p1-r64-4/traces/val_seen-$id" \
+    --output-dir "/workspace/agent-runs/$run" || break
+done
+runs=../havln-workspace/agent-runs
+python scripts/compare_spatial_frames.py \
+  --before "$runs/spatial-r64-4-verified" --after "$runs/$run" \
+  --output-dir "../havln-workspace/$run-figures" \
+  val_seen-57/obs_000000 val_seen-57/obs_000045 val_seen-452/obs_000116 val_seen-541/obs_000230
+python scripts/serve_agent_replay.py --output-dir "$runs/$run"
+```

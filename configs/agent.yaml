@@ -65,3 +65,14 @@ hybrid:
   image_max_edge: 448
   max_turns_without_forward: 4
   local_budget: 1200
+
+# Optional Codex MCP mapper. Select passive/active with --spatial-mode.
+spatial_map:
+  device: auto   # Open3D tensor Hybrid on the Habitat GPU when CUDA is available
+  size_m: 10.0
+  cell_m: 0.05
+  min_depth_m: 0.2
+  max_depth_m: 5.0
+  keyframes: 8
+  dynamic_ttl_s: 3.0
+  safety_margin_m: 0.02  # Advisory swept clearance beyond the reference radius

@@ -9,7 +9,7 @@ TRACE_NAMES = ('api.jsonl','navigation_agent.jsonl','task_planner.jsonl',
     'visual_perception.jsonl','tools.jsonl','steps.jsonl','safety.jsonl',
     'progress.jsonl','events.jsonl','memory.jsonl','memory.json','episode.json',
     'summary.json','result.json','final_state.json','failure.json','state.jsonl',
-    'simulator_metrics.json','simulator_metrics.jsonl')
+    'simulator_metrics.json','simulator_metrics.jsonl','spatial.jsonl')
 
 
 def read(path, default):
@@ -45,6 +45,14 @@ def select_frames(trace, interval):
               for o in observations if 'rgb_hash' in o and 'depth_hash' in o}
     steps = rows(trace/'steps.jsonl')
     indices = set()
+    for sample in rows(trace/'simulator_metrics.jsonl'):
+        idx = sample.get('step_index')
+        if (sample.get('phase') == 'action' and type(idx) is int and 0 <= idx < len(steps)
+                and steps[idx].get('action') == sample.get('action')):
+            metrics = sample.get('metrics') or {}
+            if any((metrics.get(key) or {}).get('is_collision') is True
+                   for key in ('collisions', 'collisions_detail')):
+                indices.add(idx)
     for i, action in enumerate(steps):
         if i%interval==0 or action.get('action')=='MOVE_FORWARD':
             indices.update((max(0,i-1),i,min(i+1,len(steps)-1)))

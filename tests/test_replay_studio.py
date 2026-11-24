@@ -122,6 +122,33 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             replay.frame('obs_9999','rgb')
 
+    def test_action_metrics_use_post_action_index_and_preserve_missing_measurements(self):
+        actions = ['TURN_LEFT', 'MOVE_FORWARD', 'STOP']
+        steps = [dict(step=i, action=a, input_file=f'obs_{i}.npz', post_file=f'obs_{i+1}.npz')
+                 for i, a in enumerate(actions)]
+        (self.trace/'steps.jsonl').write_text(''.join(json.dumps(s)+'\n' for s in steps))
+        samples = [
+            dict(phase='reset', step_index=-1, metrics={'distance_to_goal': 9}),
+            dict(phase='action', step_index=0, action='TURN_LEFT',
+                 metrics=dict(distance_to_goal=8, collisions=dict(is_collision=False))),
+            dict(phase='action', step_index=1, action='MOVE_FORWARD',
+                 metrics=dict(distance_to_goal=7.5, collisions_detail=dict(is_collision=True))),
+            dict(phase='action', step_index=2, action='TURN_RIGHT',
+                 metrics=dict(distance_to_goal=0, collisions=dict(is_collision=True))),
+        ]
+        (self.trace/'simulator_metrics.jsonl').write_text(''.join(json.dumps(s)+'\n' for s in samples))
+        for path in (self.root, self.root.parent/'metrics.zip'):
+            if path.suffix:
+                pack(self.root, path, frames='critical')
+            source = ReplaySource(path)
+            if source.zip:
+                self.addCleanup(source.zip.close)
+            replay = EpisodeReplay(source, 'val_seen-1')
+            events = [e for e in replay.overview()['events'] if e['kind']=='action']
+            self.assertEqual([(e.get('distance_to_goal_m'), e.get('collision')) for e in events],
+                             [(8, False), (7.5, True), (None, None)])
+            self.assertEqual(events[1]['after_id'], 'obs_2')
+
 
 if __name__ == '__main__':
     unittest.main()

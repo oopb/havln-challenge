@@ -64,6 +64,19 @@ TOOLS = [
 ]
 
 
+MAP_NAMES = ("query_local_map", "query_navigation_history", "get_bev_image")
+MAP_TOOLS = [
+    {"name": name, "description": description, "inputSchema": {
+        "type": "object", "properties": props, "additionalProperties": False}}
+    for name, description, props in (
+        (MAP_NAMES[0], "Observed body-width corridor. Relative degrees, right positive.", {
+            "angle_deg": {"type": "number", "minimum": -180, "maximum": 180},
+            "distance_m": {"type": "number", "exclusiveMinimum": 0},
+            "candidates": {"type": "boolean"}}),
+        (MAP_NAMES[1], "Measured motion, visits and nearest keyframe.", {}),
+        (MAP_NAMES[2], "Small BEV image for this observation.", {}))]
+
+
 class MCPServer:
     def __init__(self, episode, reader=None, writer=None):
         self.episode = episode
@@ -86,7 +99,7 @@ class MCPServer:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": TOOLS}
+            return {"tools": TOOLS + (MAP_TOOLS if getattr(self.episode, "spatial_mode", "off") == "active" else [])}
         if method == "tools/call":
             name = params.get("name")
             arguments = params.get("arguments")
@@ -109,6 +122,13 @@ class MCPServer:
                     content.append({"type": "image", "data": depth_data,
                                     "mimeType": "image/png"})
                 return {"content": content, "isError": False}
+            if name in MAP_NAMES and getattr(self.episode, "spatial_mode", "off") == "active":
+                with redirect_stdout(sys.stderr):
+                    info, image = self.episode.map_query(name, arguments)
+                content = [{"type": "text", "text": json.dumps(info)}]
+                if image:
+                    content.append({"type": "image", "mimeType": "image/png", "data": image})
+                return {"content": content, "isError": info.get("status") == "TOOL_ERROR"}
             if name == "step":
                 with redirect_stdout(sys.stderr):
                     result = self.episode.step(arguments.get("actions"), person_box=arguments.get("person_box"))

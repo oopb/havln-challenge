@@ -133,10 +133,16 @@ class CodexBatchTests(unittest.TestCase):
              patch("scripts.run_codex_batch.subprocess.Popen", FakePopen), \
              patch("scripts.run_codex_batch.subprocess.run",
                    return_value=SimpleNamespace(returncode=0)):
-            results = run_batch(args, "test", list(range(1, 9)), work)
-        self.assertEqual(len(results), 8)
-        self.assertTrue(all(x["returncode"] == 0 for x in results.values()))
-        self.assertEqual(peaks, {0: 2, 1: 2})
+            args.batch = 4
+            args.spatial_workers_per_gpu = 2
+            for mode in ("off", "active", "passive"):
+                args.spatial_mode = mode
+                peaks = {0: 0, 1: 0}
+                results = run_batch(args, "test", list(range(1, 17)), work)
+                self.assertEqual(len(results), 16)
+                self.assertTrue(all(x["returncode"] == 0 for x in results.values()))
+                expected = 4 if mode == "off" else 2
+                self.assertEqual(peaks, {0: expected, 1: expected})
 
     def test_preflight_and_no_archive_flag_do_not_start_paid_model_unnecessarily(self):
         with patch("scripts.run_codex_batch.preflight"), \

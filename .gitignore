@@ -15,6 +15,7 @@ __pycache__/
 /scene_datasets
 /recompute_navmesh
 /Multi-Human-Annotations
-/tests
+/tests/*
+!/tests/test_rgbd_map.py
 /download_mp.py
 /codex-runs/

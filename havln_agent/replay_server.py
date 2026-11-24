@@ -8,6 +8,7 @@ from functools import lru_cache
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -182,6 +183,18 @@ class EpisodeReplay:
         self.api = source.lines(episode, 'api.jsonl')
         self.steps = source.lines(episode, 'steps.jsonl')
         self.tools = source.lines(episode, 'tools.jsonl')
+        self.spatial = {r['observation_id']: r for r in source.lines(episode, 'spatial.jsonl')
+                        if isinstance(r.get('observation_id'), str)}
+        decisions = {r['call_id']: r for r in self.tools if r.get('call_id')
+                     and (r.get('call') or {}).get('tool') == 'step'}
+        self.action_decisions = {}
+        for row in self.steps:
+            tool = decisions.get(row.get('tool_call_id'), {})
+            args = (tool.get('call') or {}).get('args') or {}
+            if args.get('evidence') and row.get('origin') != 'budget_guard':
+                self.action_decisions[row.get('step')] = {
+                    'evidence': args['evidence'], 'route_cue': args.get('route_cue'),
+                    'observation_id': tool.get('evidence_observation_id')}
         self.events_log = source.lines(episode, 'events.jsonl')
         # Codex CLI JSON events are a separate, ordered model/tool stream.
         # Do not fabricate a cross-stream clock with Habitat action events.
@@ -207,6 +220,29 @@ class EpisodeReplay:
         self.precise_order = bool(self.events)
         if not self.events:
             self.events = self._legacy_events()
+        # Simulator samples describe the result of an atomic action. Reset has
+        # its own row; use the recorded index and action, never line offsets.
+        measurements = {}
+        for sample in source.lines(episode, 'simulator_metrics.jsonl'):
+            idx = sample.get('step_index')
+            if sample.get('phase') != 'action' or type(idx) is not int or not 0 <= idx < len(self.steps):
+                continue
+            row = self.steps[idx]
+            if row.get('step', idx) != idx or sample.get('action') != row.get('action'):
+                continue
+            metrics = sample.get('metrics') or {}
+            distance = metrics.get('distance_to_goal')
+            hit = (metrics.get('collisions') or {}).get('is_collision')
+            if type(hit) is not bool:
+                hit = (metrics.get('collisions_detail') or {}).get('is_collision')
+            measurements[idx] = dict(collision=hit if type(hit) is bool else None,
+                                     distance_to_goal_m=distance if type(distance) in (int, float)
+                                     and math.isfinite(distance) and distance >= 0 else None)
+        self.hit_frames = {Path(self.steps[i]['post_file']).stem for i, m in measurements.items()
+                           if m['collision'] and self.steps[i].get('post_file')}
+        for ev in self.events:
+            if ev.get('kind') == 'action':
+                ev.update(measurements.get(ev.get('step'), {}))
         self.habitat_event_count = len(self.events)
         self.codex_links = self._match_codex_tool_receipts()
         # Appended as a clearly separate event group, never asserted to be
@@ -245,7 +281,7 @@ class EpisodeReplay:
             name = item.get('tool')
             arguments = item.get('arguments') or {}
             if (not isinstance(arguments, dict) or
-                    name not in ('observe', 'step') or
+                    name not in ('observe', 'step', 'query_local_map', 'query_navigation_history', 'get_bev_image') or
                     name != call.get('tool') or
                     arguments != (call.get('args') or {})):
                 break
@@ -256,7 +292,7 @@ class EpisodeReplay:
             if not isinstance(result, dict):
                 result = {}
             linked = dict(linked_tool=name, tool_call_id=call_id)
-            if name == 'observe':
+            if name != 'step':
                 observation_id = result.get('observation_id')
                 if isinstance(observation_id, str) and re.fullmatch(
                         r'obs_[0-9]+', observation_id):
@@ -359,7 +395,7 @@ class EpisodeReplay:
                     linked = self.codex_links.get(item.get('id'))
                     if linked:
                         # observe() images exist only upon tool completion.
-                        if (linked['linked_tool'] == 'observe' and
+                        if (linked['linked_tool'] != 'step' and
                                 row.get('type') != 'item.completed'):
                             linked = {k: v for k, v in linked.items()
                                       if k not in ('observation_id', 'depth_sent')}
@@ -369,6 +405,10 @@ class EpisodeReplay:
                             linked = {k: v for k, v in linked.items()
                                       if k != 'after_id'}
                         p.update(linked)
+            if p.get('observation_id') in self.hit_frames:
+                p['collision_frame'] = True
+            if p.get('after_id') in self.hit_frames:
+                p['after_collision_frame'] = True
             previews.append(p)
         return dict(episode=self.episode, metadata=self.meta,
                     summary=self.summary, failure=self.failure,
@@ -408,13 +448,70 @@ class EpisodeReplay:
             idx = ev.get('event_index')
             if isinstance(idx, int) and 0 <= idx < len(self.events_log):
                 row = self.events_log[idx]
-        return dict(event=ev, record=row, replay_supported=bool(
+        ident = ev.get('after_id') or ev.get('observation_id')
+        if kind == 'codex' and row and row.get('type') == 'item.completed':
+            link = self.codex_links.get((row.get('item') or {}).get('id'), {})
+            ident = link.get('after_id') or link.get('observation_id')
+        spatial = self.spatial.get(ident,{})
+        return dict(event=ev, record=row, spatial={k:v for k,v in spatial.items() if k not in ('raster','update_evidence')},
+                    decision=self.action_decisions.get(ev.get('step')) if kind == 'action' else None,
+                    replay_supported=bool(
             row and isinstance(row.get('replay'), dict)) if kind == 'api' else None)
+
+    @lru_cache(maxsize=8)
+    def _bev_labels(self, identifier):
+        from .rgbd_map.display import decode
+        record = self.spatial.get(identifier)
+        if not record or 'raster' not in record:
+            raise FileNotFoundError('No spatial update for this observation')
+        index = int(identifier[4:])
+        updates = [record]
+        while not updates[-1]['checkpoint'] and len(updates)<32:
+            index -= 1
+            prior = self.spatial.get('obs_%06d' % index)
+            if not prior or 'raster' not in prior:
+                break
+            updates.append(prior)
+        if not updates[-1]['checkpoint']:
+            raise FileNotFoundError('Incomplete spatial update chain')
+        labels = None
+        for update in reversed(updates):
+            labels = decode(update,labels)
+        return labels
 
     @lru_cache(maxsize=36)
     def frame(self, identifier, channel='rgb', max_edge=0):
         if not re.fullmatch(r'obs_[0-9]+', identifier):
             raise KeyError('Invalid frame')
+        if channel in ('bev','bev_class','bev_diff','bev_clearance','bev_cloud'):
+            from .rgbd_map.display import cloud_colors, render
+            labels = self._bev_labels(identifier)
+            record = self.spatial[identifier]
+            before = cloud = None
+            if channel!='bev' and record.get('raster_version')!=2:
+                raise FileNotFoundError('Diagnostic layers unavailable for this archive')
+            if channel=='bev_diff':
+                before = np.zeros_like(labels)
+                index = int(identifier[4:])
+                if index:
+                    key = 'obs_%06d'%(index-1)
+                    old = self._bev_labels(key)&3
+                    dx,dz = np.subtract(record['origin_cell'],self.spatial[key]['origin_cell'])
+                    n = len(old)
+                    if abs(dx)<n and abs(dz)<n:
+                        before[max(-dz,0):min(n,n-dz),max(-dx,0):min(n,n-dx)] = old[
+                            max(dz,0):min(n,n+dz),max(dx,0):min(n,n+dx)]
+            if channel=='bev_cloud':
+                from .rgbd_map.odometry import DepthFrame
+                from .perception import Camera
+                raw = self.source.trace(self.episode,'observations/'+identifier+'.npz')
+                if raw is None or not record.get('world_from_camera') or not self.camera:
+                    raise FileNotFoundError('Metric point cloud unavailable')
+                cam = Camera(**self.camera)
+                with np.load(io.BytesIO(raw),allow_pickle=False) as npz:
+                    frame = DepthFrame(npz['depth'],cam,*record['depth_range_m'])
+                cloud = cloud_colors(frame,record,cam)
+            return render(labels,record,channel,before,cloud)
         raw = self.source.trace(self.episode, 'observations/' + identifier + '.npz')
         if raw is None:
             raise FileNotFoundError('Frame not saved or omitted from compact archive')
@@ -427,6 +524,22 @@ class EpisodeReplay:
             buffer = io.BytesIO()
             image.save(buffer, format='PNG')
             return buffer.getvalue()
+        if channel == 'metric_depth' and self.camera:
+            from .perception import Camera, metric_depth
+            cam = Camera(**self.camera)
+            metres = metric_depth(depth,cam)
+            limit = self.spatial.get(identifier,{}).get("depth_range_m",[0,cam.max_depth])[1]
+            valid = np.isfinite(metres)&(metres<cam.max_depth)
+            value = (255*np.clip(np.where(valid,metres,0)/limit,0,1)).astype("uint8")
+            rgb = np.repeat(value[...,None],3,axis=2)
+            rgb[~valid] = [180,0,130]
+            image = Image.new("RGB",(rgb.shape[1],rgb.shape[0]+18))
+            image.paste(Image.fromarray(rgb))
+            from PIL import ImageDraw
+            ImageDraw.Draw(image).text((2,rgb.shape[0]),"0 - %.1f m linear | pink invalid"%limit,fill="white")
+            buf = io.BytesIO()
+            image.save(buf,format="PNG")
+            return buf.getvalue()
         if channel != 'depth':
             raise KeyError('Invalid channel')
         if self.camera:

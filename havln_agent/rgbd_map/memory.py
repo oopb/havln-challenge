@@ -1,0 +1,287 @@
+"""Local queries use the last observation. No simulator, action, or instruction inputs."""
+import resource
+import time
+
+import numpy as np
+
+from . import display
+from .grid import RollingGrid, body_pose
+from .odometry import Odometry, RGBDFrame, transform
+
+
+class SpatialMemory:
+    def __init__(self, camera, settings, gpu_id=0):
+        self.cam = camera
+        self.margin = settings.get("safety_margin_m",.02)
+        self.near = max(camera.min_depth, settings["min_depth_m"])
+        self.far = min(camera.max_depth, settings["max_depth_m"])
+        n = round(settings["size_m"]/settings["cell_m"])
+        if not 8<=n<=512 or not 0<self.near<self.far or not 1<=settings["keyframes"]<=32:
+            raise ValueError("invalid spatial grid, depth range or keyframe limit")
+        self.grid = RollingGrid(settings["size_m"],settings["cell_m"],settings["dynamic_ttl_s"])
+        self.vo = None
+        try:
+            device = settings["device"]
+            if device == "auto":
+                import open3d as o
+                device = "CUDA:"+str(gpu_id) if o.core.cuda.is_available() else "CPU:0"
+            self.vo = Odometry(settings["keyframes"],self.far,device)
+            self.backend = str(self.vo.device)
+        except (ImportError,OSError,RuntimeError) as e:
+            self.backend = "unavailable: "+str(e)[:140]
+        self.index = -1
+        self.stamp = -np.inf
+        self.pose = self.frame = self.raster = None
+        self.quality = "LOST"
+        self.trail = []
+        self.record = {}
+        self.travel = 0.
+        self.elevations = []
+        self.places = []
+        self.last_revisit = None
+
+    def visit(self,center,forward):
+        # Retain small RGB-D samples at distinct poses. These are independent
+        # of the VO keyframe FIFO and can verify revisits after it has rolled.
+        inverse = np.linalg.inv(self.pose)
+        matched = None
+        represented = False
+        for place in self.places:
+            distance = np.linalg.norm(place["center"]-center)
+            if distance>1.:
+                place["away"] = True
+            if distance>.5 or abs(self.pose[1,3]-place["y"])>.25:
+                continue
+            represented |= np.dot(place["forward"],forward)>.5
+            if not place["away"]:
+                continue
+            pts = transform(place["points"],inverse)
+            u,v,visible = self.frame.pixels(pts)
+            if visible.sum()<16:
+                continue
+            agreement = visible & (abs(self.frame.depth[v,u]-pts[:,2])<.08)
+            agreement &= np.mean(abs(self.frame.rgb[v,u].astype(float)-place["color"]),axis=1)<28
+            tiles = np.column_stack((u[agreement]*4//self.cam.width,v[agreement]*4//self.cam.height))
+            if agreement.sum()>=max(12,.55*visible.sum()) and len(np.unique(tiles,axis=0))>=4:
+                matched = place["index"]
+                place["away"] = False
+        if not represented:
+            points = transform(self.frame.points[::8,::8],self.pose)
+            h = self.cam.camera_height-points[...,1]+self.pose[1,3]
+            mask = (self.frame.depth[::8,::8]>0)&(h>.12)&(h<self.cam.robot_height)
+            pts = points[mask]
+            if len(pts)>=16:
+                take = np.linspace(0,len(pts)-1,min(192,len(pts)),dtype=int)
+                self.places.append(dict(index=self.index,center=center.copy(),forward=forward.copy(),
+                    y=self.pose[1,3],points=pts[take].astype('float32'),
+                    color=self.frame.rgb[::8,::8][mask][take].copy(),away=False))
+        return matched
+
+    def update(self, rgb, depth, observation_id, stamp=None):
+        if type(observation_id) is not int or observation_id<0:
+            raise ValueError("observation_id must be a nonnegative sequence number")
+        if observation_id <= self.index:
+            return None
+        now = time.monotonic() if stamp is None else stamp
+        if not np.isfinite(now) or now < self.stamp:
+            raise ValueError("nonchronological observation")
+        start = time.perf_counter()
+        prev_index, prev_quality = self.index,self.quality
+        self.index,self.stamp = observation_id,now
+        self.pose = self.frame = None
+        self.quality = "LOST"
+        identical = False
+        fusion_ms = 0.
+        vo_end = None
+        info, moved, stationary, revisit, turn_only = {},None,None,None,None
+        try:
+            self.frame = RGBDFrame(rgb,depth,self.cam,self.near,self.far,self.index)
+            if self.vo:
+                self.pose,self.quality,info,previous = self.vo.locate(self.frame)
+            else:
+                info = dict(reason="open3d_unavailable")
+            vo_end = time.perf_counter()
+            if self.pose is not None:
+                center,forward = body_pose(self.pose,self.cam)
+                heading = float(np.degrees(np.arctan2(*forward)))
+                identical = (previous is not None and prev_quality=="RELIABLE"
+                             and np.array_equal(previous[0].rgb,self.frame.rgb)
+                             and np.array_equal(previous[0].depth,self.frame.depth)
+                             and np.array_equal(previous[0].ray_depth,self.frame.ray_depth)
+                             and np.allclose(previous[1],self.pose,atol=1e-5))
+                if identical:
+                    # A fresh render may be byte identical. Refresh visibility
+                    # of present obstacles without another log-odds vote.
+                    self.grid.current_stamp = now
+                    self.grid.dynamic[self.grid.current_hits & self.grid.suspect] = now
+                else:
+                    fusion_start = time.perf_counter()
+                    try:
+                        self.grid.integrate(self.frame,self.pose,previous,self.cam,now)
+                    finally:
+                        fusion_ms = (time.perf_counter()-fusion_start)*1000
+                if previous and prev_quality=="RELIABLE" and previous[0].index==self.index-1:
+                    a,_ = body_pose(previous[1],self.cam)
+                    # Interpolate between consecutive registered centres only.
+                    length = np.linalg.norm(center-a)
+                    steps = int(np.ceil(2*length/self.grid.cell))+1
+                    x,z = self.grid.indices(np.linspace(a,center,steps)).T
+                    ok = (x>=0)&(z>=0)&(x<self.grid.n)&(z<self.grid.n)
+                    self.grid.visited[z[ok],x[ok]] = True
+                if self.trail and prev_quality=="RELIABLE" and prev_index==self.index-1:
+                    moved = float(np.linalg.norm(center-self.trail[-1][1]))
+                    self.travel += moved
+                    stationary = moved<.025
+                key = info.get("matched_key")
+                revisit = bool(key is not None and any(np.linalg.norm(pos-center)>.8
+                               for idx,pos,_ in self.trail if idx>=key))
+                place = self.visit(center,forward)
+                if place is not None:
+                    info["verified_place"] = place
+                    revisit = True
+                if revisit:
+                    self.last_revisit = self.index
+                self.trail.append((self.index,center,heading))
+                self.elevations.append((self.index,self.travel,float(-self.pose[1,3])))
+                recent = self.trail[-12:]
+                if len(recent)>=4 and recent[-1][0]-recent[0][0]==len(recent)-1:
+                    angles = np.unwrap(np.radians([p[2] for p in recent]))
+                    turn_only = bool(np.sum(abs(np.diff(angles)))>np.pi/2 and
+                                     max(np.linalg.norm(p[1]-center) for p in recent)<.15)
+        except Exception as error:
+            self.pose,self.quality = None,"LOST"
+            info = dict(reason="spatial_update_error",detail=str(error)[:180])
+        labels = self.grid.labels(now)
+        edges = self.grid.drop_edges(self.cam.max_step_height)
+        visible = labels | (self.grid.visited.astype("uint8")<<3) | (edges.astype("uint8")<<4)
+        integrated = self.pose is not None and not identical
+        consistency = self.grid.consistency if integrated else {"state":"NOT_COMPARED"}
+        overlap = int(np.count_nonzero(self.grid.visited & (labels==2)))
+        checkpoint = self.raster is None or self.index%32==0
+        body = None if self.pose is None else [round(float(v),4) for v in (*center,heading)]
+        frames = {} if self.vo is None else {id(f):f for f,_ in self.vo.keys}
+        if self.frame:
+            frames[id(self.frame)] = self.frame
+        if self.vo and self.vo.last:
+            frames[id(self.vo.last[0])] = self.vo.last[0]
+        arrays = [a for obj in [self.grid]+list(frames.values()) for a in vars(obj).values() if isinstance(a,np.ndarray)]
+        self.record = dict(observation_id="obs_%06d"%self.index,quality=self.quality,backend=self.backend,
+            rgbd_vo_ms=round((vo_end-start)*1000,2) if vo_end is not None else None,
+            fusion_ms=round(fusion_ms,2),registration=info,raster_version=2,map_consistency=consistency,
+            trajectory_occupied_cells=overlap,
+            world_from_camera=self.pose.tolist() if self.pose is not None else None,
+            depth_range_m=[self.near,self.far],reference_radius_m=self.cam.robot_radius,
+            safety_margin_m=self.margin,
+            update_evidence=display.encode(self.grid.evidence) if integrated else None,
+            skip_reason=("identical_rgbd" if identical else None) if body else info.get("reason"),body=body,
+            quality_changed=self.quality!=prev_quality, moved_m=None if moved is None else round(moved,4),
+            stationary=stationary,revisit=revisit,turn_only=turn_only, grid_cells=self.grid.n,
+            origin_cell=self.grid.origin.tolist(), cell_m=self.grid.cell,
+            captured_at_s=now, checkpoint=checkpoint,raster=display.encode(visible,None if checkpoint else self.raster),
+            state_arrays_bytes=sum(a.nbytes for a in arrays)+visible.nbytes+
+                sum(v.nbytes for p in self.places for v in p.values() if isinstance(v,np.ndarray)),
+            process_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            measured_path_m=round(self.travel,3),visited_cells_window=int(self.grid.visited.sum()))
+        self.raster = visible
+        self.record["front"] = self.local(0.,min(2.,self.far))
+        if self.pose is not None:
+            self.record["base_elevation_m"] = round(-float(self.pose[1,3]),3)
+            self.record["observed_ground_m"] = self.grid.foot_height(center,self.cam.robot_radius)
+            self.record["camera_pitch_deg"] = round(float(np.degrees(np.arcsin(np.clip(-self.pose[1,2],-1,1)))),2)
+        self.record["update_ms"] = round((time.perf_counter()-start)*1000,2)
+        return self.record
+
+    def local(self, angle_deg=0., distance_m=2.):
+        if (type(angle_deg) not in (float,int) or not -180<=angle_deg<=180 or
+                type(distance_m) not in (float,int) or not self.grid.cell<=distance_m<=self.far):
+            raise ValueError("invalid relative angle or query distance")
+        theta = np.radians(angle_deg)
+        if self.pose is None:
+            result = dict(state="UNKNOWN",step_state="UNKNOWN",map_consistency="NOT_COMPARED",unknown=True,free_m=None,obstacle_m=None,
+                          dynamic_m=None,observed_width_m=None,terrain="UNKNOWN")
+            if self.frame is not None:
+                # Pitch is unknown: report an optical-strip return, never body clearance.
+                x,y,z = self.frame.points.reshape(-1,3).T
+                along,across = x*np.sin(theta)+z*np.cos(theta),x*np.cos(theta)-z*np.sin(theta)
+                valid = (z>0)&(along>0)&(along<=distance_m)&(abs(across)<self.cam.robot_radius)&(abs(y)<.2)
+                if valid.sum()>=3:
+                    result["optical_return_m"] = round(float(along[valid].min()),3)
+            return dict(result,pose=self.quality)
+        center, heading = body_pose(self.pose,self.cam)
+        direction = heading*np.cos(theta)+np.array([heading[1],-heading[0]])*np.sin(theta)
+        labels = self.grid.labels(self.stamp)
+        labels[self.grid.drop_edges(self.cam.max_step_height) & (labels<2)] = 5
+        result = self.grid.corridor(labels,center,direction,self.cam.robot_radius,distance_m,
+                                    self.cam.forward_step,self.margin)
+        result["map_consistency"] = self.record.get("map_consistency",{}).get("state","UNKNOWN")
+        result["terrain"] = self.grid.terrain(center,direction,self.cam.robot_radius,distance_m,
+                self.grid.foot_height(center,self.cam.robot_radius),self.cam.max_step_height,result)
+        # Report measured base elevation change independently of whether the
+        # treads themselves were sufficiently visible for terrain classification.
+        for idx,path,height in reversed(self.elevations[:-1][-24:]):
+            if self.index-idx>=len(self.elevations) or self.index-idx>24:
+                break
+            if .25<=self.travel-path<=.9:
+                uninterrupted = self.elevations[-(self.index-idx+1)][0]==idx
+                if uninterrupted and abs(-self.pose[1,3]-height)>.06:
+                    result["recent_vertical_m"] = round(float(-self.pose[1,3]-height),3)
+                break
+        if result["terrain"] == "OBSERVED_LEVEL" and len(self.elevations)>=4:
+            # Require measured descent followed by an extended, tracked level
+            # traverse and repeated observations of flat support ahead.
+            level = []
+            for idx,path,height in reversed(self.elevations):
+                if self.index-idx!=len(level) or abs(height+self.pose[1,3])>.04:
+                    break
+                level.append((idx,path,height))
+            if len(level)>=3 and self.travel-level[-1][1]>=.4:
+                start = len(self.elevations)-len(level)
+                prior = self.elevations[max(0,start-24):start]
+                if prior and all(j[0]==level[-1][0]-len(prior)+i for i,j in enumerate(prior)):
+                    if max(j[2] for j in prior)-level[-1][2]>.14:
+                        result["terrain"] = "POSSIBLE_LANDING_AFTER_DESCENT"
+        return dict(result,pose=self.quality)
+
+    def history(self):
+        out = {k:self.record.get(k) for k in ("quality","body","moved_m","stationary","measured_path_m",
+                                                "visited_cells_window","revisit","turn_only")}
+        if self.pose is not None and self.vo.keys:
+            center,_ = body_pose(self.pose,self.cam)
+            distances = [(np.linalg.norm(body_pose(p,self.cam)[0]-center),f.index) for f,p in self.vo.keys]
+            prior = [(d,i) for d,i in distances if i!=self.index]
+            d,i = min(prior or distances)
+            out.update(nearest_key=i,key_distance_m=round(float(d),2))
+        return out
+
+    def query(self,name,**kwargs):
+        if name=="query_local_map":
+            detail = kwargs.pop("candidates",False)
+            if type(detail) is not bool:
+                raise ValueError("candidates must be boolean")
+            out = self.local(**kwargs)
+            if detail:
+                out["sides"] = {str(a):self.local(a,kwargs.get("distance_m",2.))["state"] for a in (-45,45)}
+            return out
+        if kwargs:
+            raise ValueError("unexpected map query arguments")
+        if name=="query_navigation_history":
+            return self.history()
+        if name=="get_bev_image":
+            return display.render(self.raster,self.record)
+        raise ValueError("unknown map query")
+
+    def summary(self):
+        return observation_summary(self.record, self.last_revisit is not None and self.index-self.last_revisit<=4)
+
+
+def observation_summary(record, recent_revisit):
+    if record["quality"]!="RELIABLE":
+        return "Spatial: pose="+record["quality"]+"; map fusion paused."
+    parts = []
+    if recent_revisit:
+        parts.append("verified revisit")
+    if record["turn_only"]:
+        parts.append("turning with little translation")
+    if record["front"].get("dynamic_m") is not None:
+        parts.append("possible moving obstacle ahead")
+    return ("Spatial: pose=RELIABLE; "+"; ".join(parts)) if parts else None

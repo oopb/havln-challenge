@@ -102,6 +102,12 @@ def build_command(args, final_message, system_prompt_file):
         "--output-dir", args.output_dir,
         "--data-root", getattr(args, "data_root", "/data/havln2"),
     ]
+    mode = getattr(args, "spatial_mode", "off")
+    enabled = ["observe", "step"]
+    if mode != "off":
+        server_args.extend(["--spatial-mode", mode])
+    if mode == "active":
+        enabled.extend(["query_local_map", "query_navigation_history", "get_bev_image"])
     if getattr(args, "batch_child", False):
         server_args.append("--batch-child")
     # JSON arrays/strings are valid TOML inline config values. Unlike
@@ -110,7 +116,7 @@ def build_command(args, final_message, system_prompt_file):
         'mcp_servers.havln.command=' + json.dumps(server_args[0]),
         'mcp_servers.havln.args=' + json.dumps(server_args[1:]),
         'mcp_servers.havln.required=true',
-        'mcp_servers.havln.enabled_tools=["observe","step"]',
+        'mcp_servers.havln.enabled_tools=' + json.dumps(enabled, separators=(',', ':')),
         'mcp_servers.havln.default_tools_approval_mode="approve"',
         'mcp_servers.havln.supports_parallel_tool_calls=false',
         'mcp_servers.havln.startup_timeout_sec=180',
@@ -323,6 +329,7 @@ def main():
                         help="Must be available to your Codex CLI account")
     parser.add_argument("--reasoning-effort", default="medium",
                         choices=("low", "medium", "high", "xhigh"))
+    parser.add_argument("--spatial-mode", choices=("off","baseline","passive","active"), default="off")
     parser.add_argument("--container", default="havln-cma")
     parser.add_argument("--data-root", default="/data/havln2",
                         help="Container-side HA-VLN dataset root")
@@ -376,7 +383,11 @@ def main():
     staging_root = Path(tempfile.mkdtemp(prefix="havln-codex-audit-"))
     staged_dir = staging_root / "codex"
     staged_dir.mkdir()
-    system_prompt = (PROMPT.rstrip() + "\n\nRoute instruction for this episode:\n" +
+    prompt = PROMPT
+    if args.spatial_mode == "active":
+        prompt = prompt.replace("Use only havln.observe and havln.step.",
+                                "Use havln.observe and havln.step. Query spatial tools when useful.")
+    system_prompt = (prompt.rstrip() + "\n\nRoute instruction for this episode:\n" +
                      instruction + "\n")
     system_prompt_file = staged_dir / "prompt.txt"
     system_prompt_file.write_text(system_prompt, encoding="utf-8")

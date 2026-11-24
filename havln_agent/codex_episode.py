@@ -46,7 +46,7 @@ FORWARD_INTERRUPTION_FEEDBACK = {
 
 class CodexEpisode:
     def __init__(self, env, camera, episode_id, split, max_steps, output_dir,
-                 batch_mode=False, data_root=None):
+                 batch_mode=False, data_root=None, spatial_mode='off', spatial_settings=None, gpu_id=0):
         if type(max_steps) is not int or not 1 <= max_steps <= 500:
             raise ValueError("max_steps must be an integer in [1, 500]")
         if split not in ("test", "val_seen", "val_unseen"):
@@ -106,6 +106,17 @@ class CodexEpisode:
         self.end_reason = None
         self.finalized = False
 
+        self.spatial_mode = spatial_mode
+        self.mapper = None
+        self.map_error = None
+        self.last_spatial_summary = None
+        if spatial_mode in ("passive", "active"):
+            try:
+                from .rgbd_map.memory import SpatialMemory
+                self.mapper = SpatialMemory(camera, spatial_settings, gpu_id)
+            except Exception as error:
+                self.map_error = str(error)[:180]
+
         raw = self.env.reset()
         self.evaluator.reset(self.env)
         if str(self.env.current_episode.episode_id) != self.episode_id:
@@ -123,19 +134,36 @@ class CodexEpisode:
             "architecture": "codex_mcp_v1",
             "camera": asdict(camera),
             "max_steps": max_steps,
+            **({"spatial_mode": spatial_mode, "spatial_settings": spatial_settings} if spatial_mode != "off" else {}),
         })
 
     def _append(self, filename, row):
         with (self.directory / filename).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
 
-    def _save(self, observation):
+    def _save(self, observation, action=None):
         identifier = "obs_%06d" % self.observation_count
         self.observation_count += 1
         np.savez_compressed(self.directory / "observations" / (identifier + ".npz"),
                             rgb=observation.rgb, depth=observation.depth,
                             pitch_deg=observation.pitch_deg)
         self.replay.observation(identifier)
+        if self.mapper is not None:
+            try:
+                row = self.mapper.update(observation.rgb, observation.depth, self.observation_count-1,
+                                         observation.captured_at)
+                if row is not None:
+                    self._append("spatial.jsonl", dict(row, action=action))
+            except Exception as error:
+                # No partial or stale state may answer the next query.
+                self.map_error = str(error)[:180]
+                self.mapper = None
+        if self.map_error:
+            try:
+                self._append("spatial.jsonl", dict(observation_id=identifier, quality="LOST",
+                                                   skip_reason=self.map_error))
+            except OSError:
+                pass
         return identifier
 
     def _start_tool(self, name):
@@ -328,6 +356,11 @@ class CodexEpisode:
             if hint:
                 info["motion_hint"] = hint
         arguments = {} if include_depth is None else {"include_depth": include_depth}
+        if self.spatial_mode == "active":
+            summary = self.mapper.summary() if self.mapper else "Spatial: pose=LOST; mapper unavailable."
+            if summary and summary != self.last_spatial_summary:
+                info["spatial"] = summary
+            self.last_spatial_summary = summary
         self._end_tool(ident, "observe", arguments, dict(info, status="OK"))
         if stall_inspection:
             self._stall_depth_pending = False
@@ -342,6 +375,24 @@ class CodexEpisode:
         self._last_observed_opening = opening
         self._last_observed_edge = occluded_side
         return info, base64.b64encode(buffer.getvalue()).decode("ascii"), depth_data
+
+    def map_query(self, name, arguments):
+        ident = self._start_tool(name)
+        data = None
+        try:
+            if self.mapper is None:
+                raise ValueError(self.map_error or "mapper unavailable")
+            answer = self.mapper.query(name, **arguments)
+            if isinstance(answer, bytes):
+                data = base64.b64encode(answer).decode("ascii")
+                answer = {"pose": self.mapper.quality, "image": "bev"}
+            result = dict(answer, observation_id=self.current_id,
+                          observation_age_s=round(max(0., time.monotonic()-self.mapper.stamp),2))
+        except Exception as error:
+            result = dict(status="TOOL_ERROR", pose="LOST", error=str(error)[:180],
+                          observation_id=self.current_id)
+        self._end_tool(ident,name,arguments,result)
+        return result,data
 
     def _begin_route_recheck(self):
         if self._route_recheck_steps or self._forward_run_length < 2:
@@ -396,7 +447,7 @@ class CodexEpisode:
         before = self.current_id
         forward = action == "MOVE_FORWARD"
         before_rgb = self.current.rgb if forward else None
-        pose_before = read_planar_pose(self.env) if forward else None
+        pose_before = read_planar_pose(self.env) if forward and self.spatial_mode == "off" else None
         try:
             raw, _, environment_done, info = self.env.step(action)
         except Exception as error:
@@ -420,7 +471,8 @@ class CodexEpisode:
             observation = adapt_observation(raw, self.camera)
             observation.pitch_deg = self.pitch_deg
             self.current = observation
-            self.current_id = self._save(observation)
+            self.current_id = (self._save(observation, action) if self.mapper is not None
+                               else self._save(observation))
         except Exception as error:
             self.done, self.end_reason = True, "post_action_processing_exception"
             self._append("steps.jsonl", {
@@ -683,6 +735,9 @@ class CodexEpisode:
                     self._atomic("STOP", ident, "budget_guard")
                     executed.append("STOP")
                 result = self.status()
+                if (self.spatial_mode == "active" and self.mapper and executed
+                        and executed[-1] == "MOVE_FORWARD" and self.mapper.record.get("stationary") is True):
+                    result["spatial"] = "Spatial: pose=RELIABLE; forward displacement %.3fm." % self.mapper.record["moved_m"]
                 result.update(status=("DONE" if self.done else interruption or "RUNNING"),
                               executed=executed, requested=requested)
                 if interruption:

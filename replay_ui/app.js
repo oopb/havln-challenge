@@ -74,13 +74,15 @@ function label(ev) {
     ev.role === 'navigation_agent' ? 'NavigationAgent' :
     ev.role === 'local_control' ? 'LocalController' : (ev.role || 'Model')) +
     ' · ' + (ev.purpose || 'API');
-  if (ev.kind === 'action') return '#'+String((ev.step ?? 0)+1)+' · '+(ev.action || 'ACTION');
+  if (ev.kind === 'action') return '#'+String((ev.step ?? 0)+1)+' · '+(ev.action || 'ACTION')+
+    ' · ' + (Number.isFinite(ev.distance_to_goal_m) ? '距终点 '+ev.distance_to_goal_m.toFixed(3)+' m' : '距终点未记录');
   if (ev.kind === 'tool') return (ev.tool || 'Tool') + (ev.status ? ' · ' + ev.status : '');
   if (ev.kind === 'observation') return '传感器 · ' + (ev.observation_id || '?');
   if (ev.kind === 'runtime_event') return ev.name || '运行事件';
   return ev.kind || '事件';
 }
 function badgeText(ev) {
+  if (ev.collision || (ev.kind === 'observation' && ev.collision_frame)) return '碰撞';
   if (ev.kind === 'codex') return 'CODEX';
   if (ev.kind === 'api') return ev.cache_hit ? '缓存' :
     ev.success === false ? '失败' : ev.role === 'navigation_agent' ? 'NAV' : 'VLM';
@@ -89,7 +91,7 @@ function badgeText(ev) {
   return 'EVENT';
 }
 function isIssue(ev) {
-  return (ev.kind === 'codex' &&
+  return ev.collision === true || (ev.kind === 'observation' && ev.collision_frame) || (ev.kind === 'codex' &&
       (ev.error === true ||
        /failed|error|cancelled/i.test(
          [ev.event_type, ev.status].filter(Boolean).join(' ')))) ||
@@ -106,6 +108,7 @@ function filterItems() {
     if (mode === 'api' && ev.kind !== 'api') return false;
     if (mode === 'codex' && ev.kind !== 'codex') return false;
     if (mode === 'action' && ev.kind !== 'action') return false;
+    if (mode === 'collision' && !(ev.kind === 'action' && ev.collision)) return false;
     if (mode === 'issues' && !isIssue(ev)) return false;
     if (q && !(label(ev)+' '+JSON.stringify(ev)).toLowerCase().includes(q)) return false;
     return true;
@@ -131,8 +134,15 @@ function filterItems() {
     selectIndex(state.filtered[position]);
   } else {
     state.selected = -1;
+    state.detail = null;
+    state.requestSeq++;
+    $('poseStrip').textContent = $('executionSummary').textContent = '';
+    $('mediaGallery').replaceChildren();
+    $('mediaNote').textContent = '';
     $('positionText').textContent = '没有匹配的事件';
     $('eventTitle').textContent = '';
+    $('afterSource').textContent = $('rgbSource').textContent = '';
+    document.querySelectorAll('.collision-frame').forEach(el => el.classList.remove('collision-frame'));
     $('detailsBody').replaceChildren(node('p','muted','当前筛选没有事件。'));
     setImage($('rgbImg'), $('rgbMissing'), null, '');
     setImage($('depthImg'), $('depthMissing'), null, '');
@@ -186,8 +196,10 @@ async function selectIndex(index) {
       }
     }
   }
-  $('rgbSource').textContent = frame || '';
-  $('afterSource').textContent = ev.after_id || '';
+  $('rgbSource').textContent = (frame || '') + (ev.collision_frame ? ' · 碰撞帧' : '');
+  $('afterSource').textContent = (ev.after_id || '') + (ev.after_collision_frame ? ' · 碰撞帧' : '');
+  $('rgbImg').closest('.frame-box').classList.toggle('collision-frame', ev.collision_frame === true);
+  $('afterImg').closest('.frame-box').classList.toggle('collision-frame', ev.after_collision_frame === true);
   setImage($('rgbImg'), $('rgbMissing'), frameUrl(frame), '当前真实 RGB ' + frame);
   setImage($('depthImg'), $('depthMissing'), frameUrl(frame,'depth'), '当前 Depth ' + frame);
   setImage($('afterImg'), $('afterMissing'), frameUrl(ev.after_id || null),
@@ -220,7 +232,7 @@ function mediaCard(ref, i) {
   if (url) {
     const img = node('img'); img.src = url; img.loading = 'lazy';
     img.alt = '模型输入图片 ' + (i+1);
-    img.addEventListener('click', () => window.open(url, '_blank', 'noopener'));
+    img.addEventListener('click', () => window.open(img.src, '_blank', 'noopener'));
     card.append(img);
   } else card.append(node('div','media-placeholder','图片未记录或无法还原'));
   const suffix = ref.kind === 'observation' ?
@@ -305,12 +317,37 @@ function outputView(row) {
   return wrap;
 }
 function renderDetail(detail) {
-  const ev = detail.event, row = detail.record || {};
+  const ev = state.data.events[detail.event.sequence], row = detail.record || {};
   const body = $('detailsBody'); body.replaceChildren();
   const media = row.replay?.current_media || [];
   const gallery = $('mediaGallery');
+  gallery.replaceChildren();
+  const spatial = detail.spatial;
+  if (spatial?.observation_id) {
+    body.append(section('该观测时刻的 RGB-D 空间记忆', spatial, false));
+    if (spatial.grid_cells) {
+      const card = mediaCard({kind:'observation', observation_id:spatial.observation_id, sensor:'bev'}, 0);
+      card.querySelector('img').alt = '当前观测时刻的俯视地图';
+      card.querySelector('figcaption').textContent = spatial.observation_id+' · BEV · '+spatial.quality;
+      gallery.append(card);
+      if (spatial.raster_version === 2) {
+        const select = document.createElement('select');
+        select.setAttribute('aria-label','空间地图调试图层');
+        const choices = [['bev','融合地图'],['metric_depth','线性米制深度'],['bev_clearance','机器人中心可通行区域'],['bev_diff','本帧变化与冲突']];
+        if (spatial.world_from_camera) choices.push(['bev_cloud','单帧米制点云']);
+        if (!spatial.skip_reason) choices.push(['bev_class','单帧地面、障碍与自由证据']);
+        for (const [value,title] of choices) select.add(new Option(title,value));
+        select.onchange = () => {
+          const img = card.querySelector('img');
+          img.src = frameUrl(spatial.observation_id,select.value);
+          img.alt = select.selectedOptions[0].text;
+        };
+        card.prepend(select);
+      }
+    }
+  }
   media.forEach((ref, i) => gallery.append(mediaCard(ref,i)));
-  // Codex only receives RGB on completed observe(), optionally Depth.
+  // Historical runs may have returned only RGB.
   if (ev.kind === 'codex' && ev.linked_tool === 'observe' &&
       ev.event_type === 'item.completed' && ev.observation_id) {
     gallery.append(mediaCard({kind:'observation',
@@ -318,6 +355,10 @@ function renderDetail(detail) {
     if (ev.depth_sent === true)
       gallery.append(mediaCard({kind:'observation',
         observation_id:ev.observation_id, sensor:'depth'}, 1));
+  }
+  if (ev.kind === 'action' && detail.decision?.observation_id) {
+    for (const [i, sensor] of ['rgb', 'depth'].entries())
+      gallery.append(mediaCard({kind:'observation', observation_id:detail.decision.observation_id, sensor}, i));
   }
   $('mediaNote').textContent = ev.kind === 'api' ?
     (row.replay ? media.length + ' 张当前图片，历史图片见输入' :
@@ -330,7 +371,7 @@ function renderDetail(detail) {
        ev.linked_tool === 'step' && ev.observation_id ?
         '对应本次 step() 执行前/后的真实画面；step() 只返回执行回执，不向 Codex 发送图像' :
         '该 Codex 事件没有经过验证的图像关联，不展示猜测的画面') :
-    '仅 API 请求会显示实际模型图片';
+    detail.decision?.observation_id ? '模型作出本批动作决策时参考的 RGB 和深度图' : '';
   const output = $('executionSummary');
   if (ev.kind === 'codex') {
     output.textContent = 'Codex CLI · ' + (row.type || 'event') +
@@ -425,6 +466,14 @@ function renderDetail(detail) {
         body.append(section('工具执行结果（不含调用参数）', row.result || {}, true));
       else body.append(section('工具完整原始记录', row, true));
     } else if (ev.kind === 'action') {
+      if (detail.decision) {
+        const d = detail.decision, cue = d.route_cue;
+        body.append(section('模型决策依据' + (d.observation_id ? ' · '+d.observation_id : ''), d.evidence, true));
+        if (cue) body.append(section('路线线索核对', {
+          '指令原文': cue.instruction, '实际观察': cue.observed,
+          '模型判断': {matched:'符合', uncertain:'未确认', mismatch:'不符'}[cue.match]
+        }, true));
+      }
       if (state.tab === 'input') {
         body.append(section('原子动作 / 执行前关联信息', {
           step:row.step, action:row.action, tool_call_id:row.tool_call_id,
@@ -433,6 +482,7 @@ function renderDetail(detail) {
       } else if (state.tab === 'output') {
         body.append(section('原子动作 / 执行后信息', {
           step:row.step, action:row.action, post_file:row.post_file,
+          collision:ev.collision ?? null, distance_to_goal_m:ev.distance_to_goal_m ?? null,
           motion_feedback:row.motion_feedback,
           pose_after:row.pose_after, safety:row.safety
         }, true));
@@ -651,12 +701,8 @@ async function loadEpisode(id) {
       state.data.precise_order ? '精确因果时间线' : '旧日志 · 近似顺序';
     $('orderBadge').classList.toggle('warning',
       !state.data.precise_order || state.data.codex_independent_timeline);
-    // The original "模型调用" view contains API calls only. Codex runs
-    // have an independent model/tool event stream instead.
-    if (state.data.codex_independent_timeline && !state.data.counts.api)
-      $('modeSelect').value = 'codex';
-    else if (!state.data.codex_independent_timeline && $('modeSelect').value === 'codex')
-      $('modeSelect').value = 'api';
+    $('modeSelect').value = state.data.counts.actions ? 'action' :
+      state.data.counts.codex ? 'codex' : state.data.counts.api ? 'api' : 'all';
     filterItems();
   } catch(e) { message('无法读取 Episode：'+e.message, true); }
 }

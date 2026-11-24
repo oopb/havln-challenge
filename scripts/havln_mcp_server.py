@@ -11,11 +11,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from havln_agent.codex_episode import CodexEpisode
-from havln_agent.codex_mcp import MCPServer
-from havln_agent.habitat_adapter import (camera_from_config, environment_config,
-                                         runtime_imports)
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -33,7 +28,19 @@ def main():
                         help=argparse.SUPPRESS)
     parser.add_argument("--output-dir", type=Path, required=True,
                         help="Container-side run root (contains traces/)")
+    parser.add_argument("--spatial-mode", choices=("off", "baseline", "passive", "active"), default="off")
     args = parser.parse_args()
+    settings = None
+    if args.spatial_mode in ("active", "passive"):
+        # Use the container's optional isolated Open3D environment when installed.
+        python = Path("/opt/havln-spatial/bin/python")
+        if python.exists() and sys.prefix != "/opt/havln-spatial":
+            os.execv(str(python), [str(python), *sys.argv])
+        from havln_agent.rgbd_map import configure_worker_threads
+        configure_worker_threads()
+        import yaml
+        settings = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/agent.yaml").read_text())["spatial_map"]
+
     split = args.split or ("test" if args.phase == "phase2" else "val_seen")
     if (args.phase == "phase2" and split != "test") or (
             args.phase == "phase1" and split == "test"):
@@ -42,6 +49,11 @@ def main():
         parser.error("episode-id must be numeric")
     if not 1 <= args.max_steps <= 500:
         parser.error("max-steps must be between 1 and 500")
+
+    from havln_agent.codex_episode import CodexEpisode
+    from havln_agent.codex_mcp import MCPServer
+    from havln_agent.habitat_adapter import (camera_from_config, environment_config,
+                                             runtime_imports)
 
     # Save a dedicated protocol descriptor, then send ALL regular stdout
     # (including native Habitat library prints) to stderr. MCP owns stdout.
@@ -65,7 +77,8 @@ def main():
                 controller = CodexEpisode(env, camera, args.episode_id, split,
                                           args.max_steps, args.output_dir,
                                           batch_mode=args.batch_child,
-                                          data_root=args.data_root)
+                                          data_root=args.data_root, spatial_mode=args.spatial_mode,
+                                          spatial_settings=settings, gpu_id=args.gpu_id)
                 MCPServer(controller, writer=protocol_stdout).serve()
     finally:
         if controller is not None:

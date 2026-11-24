@@ -66,19 +66,28 @@ def adapt_observation(raw, camera):
     return Observation(rgb.copy(), depth.copy(), instruction, time.monotonic())
 
 
+def metric_depth(depth, camera):
+    raw = np.asarray(depth, dtype=np.float64)
+    metres = raw * (camera.max_depth - camera.min_depth) + camera.min_depth if camera.normalized else raw
+    valid = np.isfinite(raw) & (metres > camera.min_depth) & (metres <= camera.max_depth)
+    if camera.normalized:
+        valid &= (raw > 0) & (raw <= 1)
+    return np.where(valid, metres, np.nan)
+
+
+def focal_length(camera):
+    return camera.width / (2 * math.tan(math.radians(camera.hfov) / 2))
+
+
 class Geometry:
     def __init__(self, observation, camera, margin):
         self.camera, self.margin = camera, margin
         self.pitch_deg = observation.pitch_deg
-        raw = observation.depth.astype(np.float64)
-        self.depth = raw * (camera.max_depth - camera.min_depth) + camera.min_depth if camera.normalized else raw
-        self.valid = np.isfinite(raw) & (self.depth > camera.min_depth) & (self.depth <= camera.max_depth)
-        if camera.normalized:
-            self.valid &= (raw > 0) & (raw <= 1)
-        self.depth = np.where(self.valid, self.depth, np.nan)
-        self.fx = camera.width / (2 * math.tan(math.radians(camera.hfov) / 2))
+        self.depth = metric_depth(observation.depth, camera)
+        self.valid = np.isfinite(self.depth)
+        self.fx = focal_length(camera)
         # Square pixels: fy == fx even when sensor height differs from width.
-        v, u = np.indices(raw.shape)
+        v, u = np.indices(self.depth.shape)
         self.ray_x = (u - (camera.width - 1) / 2) / self.fx
         camera_ray_height = -(v - (camera.height - 1) / 2) / self.fx
         pitch = math.radians(observation.pitch_deg)
@@ -89,7 +98,7 @@ class Geometry:
         h = camera.camera_height + self.ray_height * self.depth
         self.height = h
         self.obstacles = self.valid & (h > 0.08) & (h < camera.robot_height)
-        self.human_mask = np.zeros(raw.shape, dtype=bool)
+        self.human_mask = np.zeros(self.depth.shape, dtype=bool)
         self.human_status = dict(source='current_depth_occupancy', semantic_identity='UNKNOWN', confirmed=0, uncertain=0, unlocalized=0)
         self._support_planes = None
         self._step_checks = {}
