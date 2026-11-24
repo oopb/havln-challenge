@@ -12,16 +12,14 @@ TOOLS = [
     {
         "name": "observe",
         "description": (
-            "Return RGB and compact metadata. Add Depth after a change of view, "
-            "for a nearby obstacle, or after a forward stall. Set include_depth "
-            "to true to request Depth for a clearance check at any heading. "
+            "Return compact metadata, then the current RGB and matching Depth images. "
             "near_body_risk gives measured left/center/right regions. "
             "Depth flags indicate a blocked sweep, missing evidence, or a close edge worth inspecting from below. "
             "A recent stall may also include a direction relative to the view."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"include_depth": {"type": "boolean"}},
+            "properties": {},
             "additionalProperties": False,
         },
     },
@@ -108,6 +106,7 @@ class MCPServer:
             if not isinstance(arguments, dict):
                 raise ValueError("tool arguments must be an object")
             if name == "observe":
+                # Older clients may still send the previously advertised option.
                 include_depth = arguments.get("include_depth")
                 if (arguments.keys() - {"include_depth"} or
                         ("include_depth" in arguments and type(include_depth) is not bool)):

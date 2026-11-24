@@ -211,7 +211,10 @@ class PipelineTests(unittest.TestCase):
                 mcp=MCPServer(episode)
                 names=[t["name"] for t in mcp._dispatch("tools/list",{})["tools"]]
                 self.assertEqual("query_local_map" in names,mode=="active")
-                info=episode.observe()[0]
+                content=mcp._dispatch("tools/call",dict(name="observe",arguments={}))["content"]
+                self.assertEqual([part["type"] for part in content],["text","image","image"])
+                info=json.loads(content[0]["text"])
+                self.assertTrue(info["depth_sent"])
                 if mode!="active":
                     self.assertNotIn("spatial",info)
                 else:

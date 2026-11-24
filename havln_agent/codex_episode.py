@@ -32,6 +32,7 @@ FORWARD_INTERRUPTION_FEEDBACK = {
     "UNVERIFIED_CLEARANCE": "Depth cannot verify room on the indicated side. Inspect that area. If it remains uncertain, realign before advancing.",
     "REALIGN_FOR_CLEARANCE": "Leave more room on the tighter side. Realign and observe before advancing.",
     "REOBSERVE_FORWARD": "Inspect the current view before continuing forward. Leave clearance and use one step near obstacles.",
+    "REVIEW_DEPTH_WARNING": "Depth memory suggests risk on the next step. Check the near floor or flank, choose a wider line, or continue one step if the view supports it.",
     "ROUTE_RECHECK": "Possible reversal. Check the next landmark in a fresh view before continuing.",
     "LOW_FORWARD_PROGRESS": "The last forward action made little progress along its heading. Observe, then realign or reroute before trying again.",
     "SHORT_FORWARD_STEP": "The last step fell short. Check for a side slide or a person and choose a wider line if the same approach keeps falling short.",
@@ -81,6 +82,9 @@ class CodexEpisode:
         self._last_observed_risk = False
         self._last_observed_gaps = {}
         self._last_observed_opening = None
+        self._previous_forward_blocked = False
+        self._previous_forward_short = False
+        self._reported_forward_warning = None
         self._person_refusals = set()
         self._junctions = []
         self._last_observed_edge = None
@@ -98,8 +102,7 @@ class CodexEpisode:
         self._turn_net_deg = 0.0
         self._recent_stalls = []
         self._stalled_heading = None
-        # Grant one extra public Depth frame after a stall; do not
-        # repeatedly send it for the same blocked approach.
+        # Flag the first clearance inspection for each stalled approach.
         self._stall_depth_pending = False
         self._stall_depth_used = False
         self.done = False
@@ -251,6 +254,33 @@ class CodexEpisode:
     def _near_floor_hidden(self, geometry):
         return not self._low_step_covered and geometry.near_surface_at_lower_edge()
 
+    def _blocked_depth_map(self):
+        if self.spatial_mode != "active" or self.mapper is None or self.pitch_deg != 0:
+            return None
+        record = self.mapper.record
+        if record.get("observation_id") == self.current_id and record.get("quality") == "RELIABLE":
+            front = record.get("front", {})
+            if front.get("step_state") == "BLOCKED":
+                return front
+        return None
+
+    def _forward_warning(self):
+        front = self._blocked_depth_map()
+        return self._depth_warning(front, self.camera, self._previous_forward_blocked, self._previous_forward_short)
+
+    @staticmethod
+    def _depth_warning(front, camera, previously_blocked, short_step):
+        if not front or (previously_blocked and not short_step):
+            return None
+        if front.get("height_edge_within_step"):
+            evidence = "mapped_height_edge"
+        elif front.get("dynamic_m") is not None and front["dynamic_m"] <= camera.forward_step + camera.robot_radius:
+            evidence = "possible_moving_obstacle"
+        else:
+            evidence = "mapped_occupancy"
+        return dict(evidence=evidence, estimated_sweep_entry_m=front.get("sweep_contact_m"),
+                    source="rgbd_map", pose="RELIABLE")
+
     def _record_low_view(self, geometry, live):
         self._low_view_depth = (geometry.pitch_deg, geometry.depth)
         self._low_front_margin = self._front_margin(live)
@@ -305,6 +335,8 @@ class CodexEpisode:
             depth_reason = "requested"
         elif not self.done and view != self._last_observed_view:
             depth_reason = "view_changed"
+        elif include_depth is None:
+            depth_reason = "default"
         send_depth = depth_reason is not None
         depth_data = (depth_image_url(self.current, self.camera).split(",", 1)[1]
                       if send_depth else None)
@@ -357,6 +389,10 @@ class CodexEpisode:
                 info["motion_hint"] = hint
         arguments = {} if include_depth is None else {"include_depth": include_depth}
         if self.spatial_mode == "active":
+            warning = self._forward_warning() if not self.done else None
+            if warning:
+                info["forward_warning"] = warning
+                self._reported_forward_warning = (len(self.actions), warning["evidence"])
             summary = self.mapper.summary() if self.mapper else "Spatial: pose=LOST; mapper unavailable."
             if summary and summary != self.last_spatial_summary:
                 info["spatial"] = summary
@@ -443,11 +479,27 @@ class CodexEpisode:
                 self._junctions[i] = (point, True)
         return revisited
 
+    @staticmethod
+    def _registered_forward_poses(before, after, before_id, after_id):
+        """Use only direct RGB-D registration across this atomic action."""
+        registration = after.get("registration", {})
+        if (before.get("observation_id") != before_id or after.get("observation_id") != after_id
+                or before.get("quality") != "RELIABLE" or after.get("quality") != "RELIABLE"
+                or after.get("moved_m") is None or registration.get("matched_key") is not None
+                or registration.get("reference") != int(before_id[4:])
+                or int(after_id[4:]) != int(before_id[4:]) + 1):
+            return None, None
+        x, z, yaw = before["body"]
+        angle = np.deg2rad(yaw)
+        return (np.array([x, z]), np.array([np.sin(angle), np.cos(angle)])), np.array(after["body"][:2])
+
     def _atomic(self, action, tool_id, origin):
         before = self.current_id
         forward = action == "MOVE_FORWARD"
         before_rgb = self.current.rgb if forward else None
         pose_before = read_planar_pose(self.env) if forward and self.spatial_mode == "off" else None
+        rgbd_before = self.mapper.record if forward and self.spatial_mode == "active" and self.mapper else None
+        blocked_before = forward and bool(self._blocked_depth_map())
         try:
             raw, _, environment_done, info = self.env.step(action)
         except Exception as error:
@@ -489,13 +541,20 @@ class CodexEpisode:
         revisited = False
         interruption = None
         if forward:
-            pose_after = read_planar_pose(self.env) if pose_before is not None else None
-            if pose_after is not None:
+            position_after = None
+            if pose_before is not None:
+                pose_after = read_planar_pose(self.env)
+                if pose_after is not None:
+                    position_after = pose_after[0]
+            elif rgbd_before is not None and self.mapper:
+                pose_before, position_after = self._registered_forward_poses(
+                    rgbd_before, self.mapper.record, before, self.current_id)
+            if position_after is not None:
                 position, heading = pose_before
-                delta = pose_after[0] - position
+                delta = position_after - position
                 progress = float(delta @ heading)
                 lateral = abs(float(delta[0] * heading[1] - delta[1] * heading[0]))
-                revisited = self._revisited_approach(position, pose_after[0])
+                revisited = self._revisited_approach(position, position_after)
                 if progress < self.camera.forward_step * 0.20:
                     interruption = "LOW_FORWARD_PROGRESS"
                 elif progress < self.camera.forward_step * 0.90:
@@ -519,11 +578,15 @@ class CodexEpisode:
             self._low_blind_risk = None
             self._low_front_margin = {}
         if action in ("TURN_LEFT", "TURN_RIGHT"):
+            self._previous_forward_blocked = self._previous_forward_short = False
             angle = self.camera.turn_angle * (1 if action == "TURN_RIGHT" else -1)
             self._heading_deg += angle
             self._turn_net_deg += angle
             self._turn_total_deg += abs(angle)
         elif forward:
+            self._previous_forward_blocked = blocked_before
+            self._previous_forward_short = rgbd_before is not None and interruption in (
+                "LOW_FORWARD_PROGRESS", "SHORT_FORWARD_STEP", "SIDE_SLIDE")
             heading = self._heading_deg % 360
             if progress is not None and not interruption:
                 self._forward_run_length = (self._forward_run_length + 1
@@ -555,6 +618,8 @@ class CodexEpisode:
         }
         if progress is not None:
             row["forward_progress_m"] = round(progress, 4)
+            if rgbd_before is not None:
+                row["motion_source"] = "rgbd_odometry"
         if interruption == "NO_VISUAL_PROGRESS":
             row["motion_feedback"] = "rgb_unchanged"
         elif interruption == "LOW_FORWARD_PROGRESS":
@@ -713,7 +778,14 @@ class CodexEpisode:
                                 interruption = "REOBSERVE_FORWARD"
                                 break
                         observe_after_forward = bool(opening or edge or passed_edge or person_box is not None)
-                        tight_forward = tight_forward or observe_after_forward
+                        warning = self._forward_warning()
+                        if warning:
+                            key = (len(self.actions), warning["evidence"])
+                            if self._reported_forward_warning != key:
+                                self._reported_forward_warning = key
+                                interruption = "REVIEW_DEPTH_WARNING"
+                                break
+                        tight_forward = tight_forward or observe_after_forward or bool(warning)
                     interruption, progress = self._atomic(action, ident, "codex")
                     executed.append(action)
                     if observe_after_forward:
@@ -736,13 +808,16 @@ class CodexEpisode:
                     executed.append("STOP")
                 result = self.status()
                 if (self.spatial_mode == "active" and self.mapper and executed
-                        and executed[-1] == "MOVE_FORWARD" and self.mapper.record.get("stationary") is True):
+                        and executed[-1] == "MOVE_FORWARD" and progress is not None
+                        and self.mapper.record.get("stationary") is True):
                     result["spatial"] = "Spatial: pose=RELIABLE; forward displacement %.3fm." % self.mapper.record["moved_m"]
                 result.update(status=("DONE" if self.done else interruption or "RUNNING"),
                               executed=executed, requested=requested)
                 if interruption:
                     result["skipped_count"] = len(requested) - requested_executed
                     result["motion_feedback"] = FORWARD_INTERRUPTION_FEEDBACK[interruption]
+                    if interruption == "REVIEW_DEPTH_WARNING":
+                        result["forward_warning"] = warning
                     if interruption == "RECHECK_PERSON":
                         heading = self._heading_deg % 360
                         result["person_risk"] = person_risk

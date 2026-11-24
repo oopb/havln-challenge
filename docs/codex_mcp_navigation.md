@@ -12,19 +12,16 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   for exactly one requested split/episode.
 - Controller: havln_agent/codex_episode.py owns public RGB-D captures,
   legal six-action stepping, budgets, replay receipts and STOP/export checks.
-- MCP exposes `observe(include_depth)` and `step(actions)`. The
-  `include_depth` option is optional.
-  observe returns fresh RGB, observation ID, action budget and `pitch_deg`
-  (commanded angle relative to the initial forward view; negative is down).
-  The episode's route instruction is already in one-time system instructions.
-  Depth is sent for a measured near obstacle across the robot's **whole
-  forward body width**, once after a stalled forward in the same blocked
-  period, on the first observation at a changed heading or tilt, or when
-  the caller passes `{"include_depth": true}`. Other observations return RGB
-  only. `near_body_risk` gives at most two coherent measured regions with
-  forward distances. `depth_reason` records the first applicable reason in
-  order, `front_obstacle`, `near_body_risk`, `post_stall_inspection`,
-  `requested`, or `view_changed`.
+- MCP exposes `observe()` and `step(actions)`. Each observation returns
+  metadata followed by two PNGs in order, current RGB and the matching
+  Depth visualization. This includes the initial observation, open corridors
+  and repeat observations at the same heading. Metadata includes the
+  observation ID, action budget and commanded `pitch_deg` (negative is down).
+  The route instruction is supplied once in the system instructions.
+  `depth_reason` records the relevant clearance or view event and otherwise
+  reads `default`. Older clients can still send `include_depth=true`;
+  explicit `false` retains the old conditional image policy for those clients.
+  `near_body_risk` gives up to two measured regions and their forward distances.
   `front_obstacle_m` is included only when the legacy centerline detector
   confirms central obstruction. The regions describe measured obstacle
   locations. Use RGB to identify what occupies those regions.
@@ -203,9 +200,8 @@ instruction and existing short navigation rules are written once to
 `-c model_instructions_file=<absolute-path>` override, as Codex's system-level
 model instructions. This intentionally replaces Codex's built-in base
 instructions for the isolated navigation session. The initial user prompt
-only asks Codex to call `observe()`. Each `observe()` returns RGB and a
-short metadata text block, with optional Depth and `front_obstacle_m`; it
-does **not** repeat the route. `step()` accepts only an action list and
+only asks Codex to call `observe()`. Each `observe()` returns RGB, Depth and a
+short metadata text block that can include `front_obstacle_m`. `step()` accepts only an action list and
 returns a short text receipt without any image.
 Replay shows simulator collisions and post-action distance on the atomic-action timeline when recorded.
 Codex manages the continuous model context internally: the CLI event log
@@ -426,9 +422,9 @@ persistent simulator state between episodes.
 
 ## Retained reliability fixes (without changing the best-performing policy)
 
-The navigation policy, observation cadence, exact-RGB stall behavior, optional
-Depth policy, action batching and system prompt are restored to the
-`2cae614b` baseline. The following later fixes are retained because they
+The earlier rollback to `2cae614b` restored the navigation policy,
+observation cadence, exact-RGB stall behavior, action batching and system
+prompt. The current observation image contract is described above. The following later fixes are retained because they
 protect correctness without adding a new navigation heuristic:
 
 - After Habitat successfully executes an atomic action, record it before
@@ -451,8 +447,36 @@ On the host use base Python for the launcher and Replay Studio. The mapper runs
 inside the existing Habitat container. `off` (default) preserves the released
 controller. `baseline` runs its image-only motion feedback, excluding the
 legacy simulator pose reads. `passive` uses that same navigation path and
-records maps. `active` also exposes short event-driven summaries and three
-read-only geometry tools. Existing observe RGB and display Depth stay enabled.
+records maps. In `active`, a reliable direct RGB-D registration between the
+observations immediately before and after a forward action supplies the
+controller's forward-progress and side-slide checks. A lost registration or
+historical keyframe correction supplies no step displacement. Active mode also
+exposes short event-driven summaries and three read-only geometry tools.
+Existing observe RGB and display Depth stay enabled.
+At level pitch, active mode can return `forward_warning` when the registered
+depth map puts an obstacle or height edge inside the next 0.25 m sweep.
+It warns on entering that risk along an approach, or after measured short
+forward progress or side slip along the same heading. A turn starts a new
+approach. An observation can present the warning before the action request.
+If fresh evidence first appears inside a step call, `REVIEW_DEPTH_WARNING`
+returns the unexecuted remainder. A reviewed warning allows one forward step
+subject to the usual live Depth checks. The reported metres are estimated
+travel until the mapped footprint intersects a hazard.
+
+Run the offline next-step prediction comparison from the host checkout.
+
+```bash
+python scripts/evaluate_forward_warnings.py ../havln-workspace/agent-runs/codex-p1-r64-8 \
+  --dataset ../datadisk/datasets/havln2/HA-R2R/val_seen/val_seen.json.gz \
+  --frozen map_entry_or_short --output /tmp/havln-forward-r8
+```
+
+This writes the parameter sweep and held-building confusion counts to
+`report.json`, and pre-action frame IDs, labels and predictions to
+`predictions.csv`. Run without `--frozen` for training-only rule selection.
+The simulator collision labels and dataset building IDs are used only by the
+offline evaluation.
+
 The paid three-arm comparison should use the same episode, model, seed, and
 budget for baseline, passive and active. Use off as a separate legacy reference.
 

@@ -81,14 +81,15 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(encoded)[:8],
                          bytes([137, 80, 78, 71, 13, 10, 26, 10]))
         self.assertEqual(self.env.actions, [])
-        self.assertIsNone(depth)
-        self.assertFalse(info["depth_sent"])
+        self.assertEqual(base64.b64decode(depth)[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertTrue(info["depth_sent"])
+        self.assertEqual(info["depth_reason"], "default")
         self.assertNotIn("look_down_for_clearance", info)
         self.assertEqual(info["pitch_deg"], 0.0)
         self.assertTrue((self.controller.directory /
                          ("observations/" + info["observation_id"] + ".npz")).exists())
 
-    def test_front_obstacle_alone_triggers_optional_depth_image(self):
+    def test_front_obstacle_reports_clearance_with_rgbd(self):
         base = self.env.image()
         base["depth"] = np.full((12, 16), 0.2, dtype=np.float32)
         with patch("havln_agent.codex_episode.read_current_observation",
@@ -102,7 +103,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(depth)[:8], bytes([137, 80, 78, 71, 13, 10, 26, 10]))
         self.assertEqual(self.env.actions, [])
 
-        # MCP image order is RGB first, Depth second, only for this trigger.
+        # Risk metadata keeps the same RGB-first, Depth-second image order.
         with patch("havln_agent.codex_episode.read_current_observation",
                    return_value=adapt_observation(base, camera())):
             result = MCPServer(self.controller)._dispatch("tools/call", {
@@ -127,7 +128,10 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(receipt["call"]["args"], {"include_depth": False})
 
         repeated = server._dispatch("tools/call", {"name": "observe"})
-        self.assertEqual([p["type"] for p in repeated["content"]], ["text", "image"])
+        self.assertEqual([p["type"] for p in repeated["content"]], ["text", "image", "image"])
+        self.assertEqual(json.loads(repeated["content"][0]["text"])["depth_reason"], "default")
+        legacy = server._dispatch("tools/call", {"name": "observe", "arguments": {"include_depth": False}})
+        self.assertEqual([p["type"] for p in legacy["content"]], ["text", "image"])
         self.assertEqual(self.env.actions, ["TURN_RIGHT"])
 
     def test_observe_rejects_invalid_depth_argument(self):
@@ -394,7 +398,9 @@ class CodexEpisodeTests(unittest.TestCase):
         info, _, depth = agent.observe()
         self.assertEqual(info["recent_tight_edge"], "left")
         self.assertIsNotNone(depth)
-        self.assertIsNone(agent.observe()[2])
+        repeated, _, depth = agent.observe()
+        self.assertEqual(repeated["depth_reason"], "default")
+        self.assertIsNotNone(depth)
         self.assertEqual(agent.step(forward * 2)["executed"], forward)
         self.assertNotIn("recent_tight_edge", agent.observe()[0])
 
@@ -626,6 +632,96 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(recovered["executed"], ["MOVE_FORWARD"])
         self.assertNotIn("motion_hint", recovered)
 
+    def test_active_rgbd_motion_interrupts_remaining_forward_actions(self):
+        for dx, dz, status in ((.02, .22, "LOW_FORWARD_PROGRESS"),
+                               (.19, 0, "SHORT_FORWARD_STEP"), (.25, .04, "SIDE_SLIDE"),
+                               (.25, 0, "RUNNING")):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                episode = CodexEpisode(FakeHabitat(), camera(), "1", "test", 8, tmp)
+                episode.spatial_mode = "active"
+                mapper = SimpleNamespace(record={})
+                def update(rgb, depth, index, stamp):
+                    # At +90 degrees world X is forward and world Z is lateral.
+                    n = len(episode.actions)
+                    body = [dx*n, dz*n, 90.]
+                    mapper.record = dict(observation_id="obs_%06d" % index,
+                                         quality="RELIABLE", body=body, moved_m=np.hypot(dx, dz),
+                                         registration={"reference": index-1})
+                    return mapper.record
+                mapper.update = update
+                episode.mapper = mapper
+                with patch("havln_agent.codex_episode.read_planar_pose", side_effect=AssertionError):
+                    result = episode.step(["MOVE_FORWARD"] * 3)
+                self.assertEqual(result["status"], status)
+                if status == "RUNNING":
+                    self.assertEqual(result["executed"], ["MOVE_FORWARD"] * 3)
+                    continue
+                self.assertEqual(result["executed"], ["MOVE_FORWARD"])
+                self.assertEqual(result["forward_progress_m"], dx)
+                row = json.loads((episode.directory / "steps.jsonl").read_text())
+                self.assertEqual(row["motion_source"], "rgbd_odometry")
+
+    def test_active_motion_requires_an_adjacent_direct_registration(self):
+        a = dict(observation_id="obs_000008", quality="RELIABLE", body=[1., 2., 0.])
+        b = dict(observation_id="obs_000009", quality="RELIABLE", body=[1., 2.25, 0.],
+                 moved_m=.25, registration={"reference": 8})
+        poses = CodexEpisode._registered_forward_poses
+        for changes in ({"registration": {"reference": 8, "matched_key": 0}},
+                        {"registration": {"reference": 5}}, {"quality": "DEGRADED"},
+                        {"quality": "LOST", "body": None}, {"moved_m": None},
+                        {"observation_id": "obs_000008"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(poses(a, dict(b, **changes), a["observation_id"], b["observation_id"]),
+                                 (None, None))
+
+    def test_depth_map_warns_before_action_and_permits_reviewed_forward(self):
+        episode = self.controller
+        episode.spatial_mode = "active"
+        episode.max_steps = 20
+        mapper = SimpleNamespace(record={}, summary=lambda: None)
+        def update(rgb, depth, index, stamp):
+            z = (.25, .50, .68)[min(len(self.env.actions), 2)]
+            mapper.record = dict(observation_id="obs_%06d" % index, quality="RELIABLE",
+                                 body=[0, z, 0], moved_m=.25, registration={"reference": index-1},
+                                 front=dict(step_state="BLOCKED", sweep_contact_m=.12))
+            return mapper.record
+        mapper.update = update
+        episode.mapper = mapper
+        with patch("havln_agent.codex_episode.Geometry.forward_body_risk", return_value={
+                "next_step_prediction": "likely_contact", "affected_regions": []}):
+            blocked = episode.step(["MOVE_FORWARD"])
+            self.assertEqual(blocked["status"], "FORWARD_BLOCKED")
+            self.assertEqual(blocked["executed"], [])
+        first = episode.step(["MOVE_FORWARD"] * 2)
+        self.assertEqual(first["status"], "REVIEW_DEPTH_WARNING")
+        self.assertEqual(first["executed"], [])
+        self.assertEqual(self.env.actions, [])
+        self.assertEqual(first["forward_warning"]["estimated_sweep_entry_m"], .12)
+        # A repeated choice can proceed even without a forced LOOK or observe.
+        self.assertEqual(episode.step(["MOVE_FORWARD"])["status"], "RUNNING")
+        self.assertNotIn("forward_warning", episode.observe()[0])
+        self.assertEqual(episode.step(["MOVE_FORWARD"])["status"], "SHORT_FORWARD_STEP")
+        self.assertIn("forward_warning", episode.observe()[0])
+        # Reacquiring a changed heading starts a new approach.
+        episode.step(["TURN_RIGHT"])
+        self.assertIn("forward_warning", episode.observe()[0])
+        self.assertEqual(episode.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_forward_warning_needs_active_current_reliable_occupancy(self):
+        episode = self.controller
+        front = dict(step_state="BLOCKED", height_edge_within_step=True, sweep_contact_m=0.)
+        row = dict(observation_id=episode.current_id, quality="RELIABLE", front=front)
+        episode.mapper = SimpleNamespace(record=row)
+        for mode in ("off", "baseline", "passive"):
+            episode.spatial_mode = mode
+            self.assertIsNone(episode._forward_warning())
+        episode.spatial_mode = "active"
+        self.assertEqual(episode._forward_warning()["evidence"], "mapped_height_edge")
+        for changes in ({"quality": "LOST"}, {"observation_id": "obs_stale"},
+                        {"front": {"step_state": "UNKNOWN"}}, {"front": {"step_state": "OBSERVED_FREE"}}):
+            episode.mapper.record = dict(row, **changes)
+            self.assertIsNone(episode._forward_warning())
+
     def test_preflight_sensor_error_consumes_no_action_and_can_recover(self):
         with patch.object(self.env, "get_observations_at", return_value=None):
             reply = self.controller.step(["MOVE_FORWARD"])
@@ -691,7 +787,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(recovered["pitch_deg"], 0.0)
         self.assertEqual(recovered["depth_reason"], "view_changed")
 
-    def test_post_stall_inspection_depth_is_one_shot_even_without_obstacle(self):
+    def test_post_stall_inspection_hint_is_one_shot_with_default_depth(self):
         agent = CodexEpisode(FakeHabitat(), camera(), "1", "test", 32,
                              Path(self.tempdir.name) / "stall_depth")
         initial = agent.env.image()
@@ -703,7 +799,7 @@ class CodexEpisodeTests(unittest.TestCase):
             first = agent.step(["MOVE_FORWARD"] * 3)
             self.assertEqual(first["status"], "NO_VISUAL_PROGRESS")
             self.assertEqual(first["executed"], ["MOVE_FORWARD"])
-            # A second stall before inspection must not queue extra images.
+            # Multiple stalls before inspection share one inspection cue.
             second = agent.step(["MOVE_FORWARD"])
             self.assertEqual(second["status"], "NO_VISUAL_PROGRESS")
         with patch("havln_agent.codex_episode.read_current_observation",
@@ -720,11 +816,11 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(info["depth_reason"], "post_stall_inspection")
         self.assertNotIn("front_obstacle_m", info)
         next_info = json.loads(second_observation["content"][0]["text"])
-        self.assertFalse(next_info["depth_sent"])
+        self.assertTrue(next_info["depth_sent"])
+        self.assertEqual(next_info["depth_reason"], "default")
         self.assertEqual([p["type"] for p in second_observation["content"]],
-                         ["text", "image"])
-        # Another stall within the same locally blocked period is still
-        # allowed but cannot trigger an endless series of extra Depth frames.
+                         ["text", "image", "image"])
+        # Another stall in this blocked period does not repeat the inspection cue.
         with patch.object(agent.env, "step", side_effect=blocked), \
              patch.object(agent.env, "get_observations_at", return_value=initial):
             self.assertEqual(agent.step(["MOVE_FORWARD"])["status"],
@@ -733,8 +829,8 @@ class CodexEpisodeTests(unittest.TestCase):
                    side_effect=lambda env, cam, instruction:
                    adapt_observation(initial, cam)):
             later_info, _, later_depth = agent.observe()
-        self.assertFalse(later_info["depth_sent"])
-        self.assertIsNone(later_depth)
+        self.assertEqual(later_info["depth_reason"], "default")
+        self.assertIsNotNone(later_depth)
         # New visually changing forward enables a new one-shot inspection.
         self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "RUNNING")
         with patch.object(agent.env, "step", side_effect=lambda action: (
@@ -977,7 +1073,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in replies], [1, 2, 3, 4])
         observe = replies[1]["result"]["tools"][0]
         self.assertEqual(observe["name"], "observe")
-        self.assertEqual(observe["inputSchema"]["properties"]["include_depth"]["type"], "boolean")
+        self.assertEqual(observe["inputSchema"]["properties"], {})
         content = replies[2]["result"]["content"]
         self.assertEqual([p["type"] for p in content], ["text", "image", "image"])
         self.assertEqual([p["mimeType"] for p in content[1:]], ["image/png", "image/png"])
@@ -1336,7 +1432,8 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertIn("parallel to the furniture edge", PROMPT)
         self.assertIn("Do not cut diagonally across a doorway", PROMPT)
         self.assertIn("until the whole body has cleared the corner or door frame", PROMPT)
-        self.assertIn('request {"include_depth": true} if the needed Depth is missing', PROMPT)
+        self.assertIn("Each observe() returns RGB and Depth together", PROMPT)
+        self.assertNotIn("include_depth", PROMPT)
         self.assertIn("Turn in place, observe at the new heading", PROMPT)
         self.assertIn("Check left and right clearance, the nearest corner, and the floor ahead", PROMPT)
         self.assertIn("LOOK_DOWN once and observe the low RGB-D view", PROMPT)
