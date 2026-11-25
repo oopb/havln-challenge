@@ -460,6 +460,21 @@ class OdometryTests(unittest.TestCase):
         np.testing.assert_allclose(self.m.pose[:3,3],[0.,0.,.07],atol=.02)
         self.assertIsNone(recovered["moved_m"])
 
+    def test_double_resection_recovers_world_pose_from_non_origin_anchor(self):
+        reference = pose(x=.45,yaw=10)
+        frame = RGBDFrame(*room(reference),CAM,.2,5,7)
+        vo = self.m.vo
+        vo.keys.append((frame,reference))
+        vo.last = vo.keys[-1]
+        first = RGBDFrame(*room(reference),CAM,.2,5,20)
+        second_pose = reference @ pose(z=.07)
+        second = RGBDFrame(*room(second_pose),CAM,.2,5,21)
+        self.assertIsNone(vo.recover_keyframe(first,None))
+        relative,_ = vo.match(first,second,flow=True)
+        recovered,info = vo.recover_keyframe(second,relative)
+        self.assertEqual(info["matched_key"],7)
+        np.testing.assert_allclose(recovered,second_pose,atol=.025)
+
     def test_loop_correction_does_not_draw_or_count_the_pose_jump(self):
         self.update(pose(),0)
         self.update(pose(),1)

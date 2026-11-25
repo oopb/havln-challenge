@@ -16,6 +16,7 @@ from PIL import Image
 
 from .habitat_adapter import read_current_observation, read_planar_pose
 from .perception import Geometry, adapt_observation, depth_image_url
+from .rgbd_map.annotations import anchor_note, surface_sample, visible_notes
 from .replay_capture import ReplayRecorder
 from .submission_contract import atomic_json, check_rows
 from .simulator_evaluation import SimulatorMetricCapture, publish_run_metrics
@@ -80,6 +81,8 @@ class CodexEpisode:
         self._last_observed_step = None
         self._last_observed_id = None
         self.route_evidence = []
+        self.map_notes = []
+        self._pictured_map = None
         self._view_needs_observe = False
         self._last_observed_risk = False
         self._last_observed_gaps = {}
@@ -175,6 +178,7 @@ class CodexEpisode:
         return identifier
 
     def _start_tool(self, name):
+        self._note_event = None
         self.tool_count += 1
         ident = "codex_tool_%04d" % self.tool_count
         self.replay.event("tool", tool_index=self.tool_count - 1,
@@ -186,6 +190,7 @@ class CodexEpisode:
             "call_id": ident, "actor": "codex",
             "call": {"tool": name, "args": arguments},
             "result": result,
+            **({"map_note": self._note_event} if self._note_event is not None or result.get("evidence") else {}),
         })
 
     @property
@@ -336,28 +341,44 @@ class CodexEpisode:
         elif reviewed:
             self._low_blind_risk = None
 
-    def _remember_evidence(self, text):
+    def _remember_evidence(self, text, point=None):
         if not isinstance(text, str) or not text.strip() or len(text) > 160:
             raise ValueError("evidence must be a short visual observation (1-160 characters)")
         if self._last_observed_id is None:
             raise ValueError("observe the scene before supplying evidence")
+        if point is not None and (not isinstance(point,list) or len(point)!=2 or
+                any(type(v) not in (float,int) or not 0<=v<=1 for v in point)):
+            raise ValueError("evidence_point requires normalized [x,y] on the pictured surface")
         note = dict(observation_id=self._last_observed_id, text=text.strip())
+        if self._pictured_map is not None:
+            record,calibration = self._pictured_map
+            sample = surface_sample(calibration,point)
+            marker = anchor_note(note,record,sample,[self.camera.camera_x,self.camera.camera_z],self.tool_count)
+            if marker and not any(all(old[k]==marker[k] for k in ("observation_id","text","xz_m","kind"))
+                                  for old in self.map_notes):
+                self.map_notes.append(marker)
+                del self.map_notes[:-128]
+                # Archive optical coordinates so Replay can use its own RGB-D trajectory.
+                self._note_event = dict(note,id=self.tool_count,sample=sample,visible_from=self.observation_count)
+
         if not self.route_evidence or self.route_evidence[-1] != note:
             self.route_evidence.append(note)
             del self.route_evidence[:-3]
         return note
 
-    def observe(self, *, actions=None, include_depth=None, evidence=None):
+    def observe(self, *, actions=None, include_depth=None, evidence=None, evidence_point=None):
         arguments = {} if include_depth is None else {"include_depth": include_depth}
         if evidence is not None:
             arguments["evidence"] = evidence
+        if evidence_point is not None:
+            arguments["evidence_point"] = evidence_point
         if actions is not None:
             arguments["actions"] = actions
         if actions is not None and (not isinstance(actions, list) or actions):
             return self._execute_actions("observe", arguments)
         ident = self._start_tool("observe")
         try:
-            note = self._remember_evidence(evidence) if evidence is not None else None
+            note = self._remember_evidence(evidence,evidence_point) if evidence is not None or evidence_point is not None else None
         except ValueError as error:
             info = dict(self.status(), status="TOOL_ERROR", error=str(error))
             self._end_tool(ident, "observe", arguments, info)
@@ -479,6 +500,11 @@ class CodexEpisode:
         self._last_observed_view = view
         self._last_observed_step = len(self.actions)
         self._last_observed_id = self.current_id
+        self._pictured_map = None
+        if self.mapper and self.mapper.record.get("observation_id")==self.current_id:
+            frame = getattr(self.mapper,"frame",None)
+            self._pictured_map = (self.mapper.record,(frame.depth,frame.K)
+                                  if frame is not None and hasattr(frame,"K") else None)
         self._view_needs_observe = False
         self._last_observed_risk = has_risk
         self._last_observed_gaps = {
@@ -494,12 +520,27 @@ class CodexEpisode:
         try:
             if self.mapper is None:
                 raise ValueError(self.map_error or "mapper unavailable")
-            answer = self.mapper.query(name, **arguments)
-            if name == "query_navigation_history" and self.route_evidence:
+            query_args = dict(arguments)
+            term = query_args.pop("evidence_text",None) if name=="query_navigation_history" else None
+            if term is not None and (not isinstance(term,str) or not term.strip() or len(term)>80):
+                raise ValueError("evidence_text must be 1-80 characters")
+            markers = visible_notes(self.map_notes,self.mapper.record) if self.map_notes else []
+            if term is not None:
+                markers = [entry for entry in self.map_notes if term.strip().casefold() in entry["text"].casefold()][-5:]
+            if name=="get_bev_image" and markers and not arguments:
+                from .rgbd_map.display import render
+                answer = render(self.mapper.raster,self.mapper.record,markers=markers,diagnostics=False)
+            else:
+                answer = self.mapper.query(name, **query_args)
+            if name == "query_navigation_history" and self.route_evidence and term is None:
                 answer["recent_evidence"] = list(self.route_evidence)
             if isinstance(answer, bytes):
                 data = base64.b64encode(answer).decode("ascii")
                 answer = {"pose": self.mapper.quality, "image": "bev"}
+                if markers:
+                    answer["markers"] = markers
+            elif name=="query_navigation_history" and (markers or term is not None):
+                answer["map_evidence"] = markers
             # The navigation interface reports hazards, measurement limits and geometry.
             # Keep positive VO and occupancy classifications in the diagnostic record.
             answer = dict(answer)
@@ -777,10 +818,12 @@ class CodexEpisode:
             self.done, self.end_reason = True, "action_budget_exhausted"
         return interruption, progress
 
-    def step(self, requested, person_box=None, *, evidence=None, return_view=False):
+    def step(self, requested, person_box=None, *, evidence=None, evidence_point=None, return_view=False):
         arguments = {"actions": requested}
         if evidence is not None:
             arguments["evidence"] = evidence
+        if evidence_point is not None:
+            arguments["evidence_point"] = evidence_point
         if person_box is not None:
             arguments["person_box"] = person_box
         response = self._execute_actions("step", arguments, return_view=return_view)
@@ -816,13 +859,14 @@ class CodexEpisode:
                 if len(requested) > available and not (
                         len(requested) == self.remaining and requested[-1] == "STOP"):
                     raise ValueError("batch exceeds remaining action budget; reserve final STOP")
-                if "evidence" in arguments:
-                    note = self._remember_evidence(arguments["evidence"])
+                if "evidence" in arguments or "evidence_point" in arguments:
+                    note = self._remember_evidence(arguments.get("evidence"),arguments.get("evidence_point"))
                 executed = []
                 interruption = None
                 risk = None
                 progress = None
                 tight_forward = False
+                batch_risk = None
                 person_risk = opening = None
                 for action in requested:
                     if self.done:
@@ -930,6 +974,21 @@ class CodexEpisode:
                                 interruption = "REOBSERVE_FORWARD"
                                 break
                         observe_after_forward = bool(opening or edge or passed_edge or person_box is not None)
+                        # On a model-selected single step these remain advisories.
+                        # Re-evaluate before every queued forward, including blind
+                        # flanks where only the expanded capsule makes contact.
+                        front = self._front_depth_map() or {}
+                        advisory = front.get("margin_risk") or (
+                            front.get("step_state") == "BLOCKED" and
+                            front.get("obstacle_source") == "history" and
+                            front.get("first_contact_kind","occupancy") == "occupancy"
+                            and not front.get("step_hazard"))
+                        if advisory:
+                            batch_risk = dict(observation_id=self.current_id,
+                                reason="safety_margin" if front.get("margin_risk") else "historical_occupancy")
+                        if executed and advisory:
+                            interruption = "REOBSERVE_FORWARD"
+                            break
                         warning = self._forward_warning(pictured_box)
                         if warning:
                             key = (len(self.actions), warning["evidence"], warning.get("sweep_region"))
@@ -942,7 +1001,7 @@ class CodexEpisode:
                                     self._reported_person_warning = person_key
                                 interruption = "REVIEW_DEPTH_WARNING"
                                 break
-                        tight_forward = tight_forward or observe_after_forward or bool(warning)
+                        tight_forward = tight_forward or observe_after_forward or bool(warning) or advisory
                     interruption, progress = self._atomic(action, ident, "codex")
                     executed.append(action)
                     if observe_after_forward:
@@ -985,6 +1044,8 @@ class CodexEpisode:
                         result["contact_risk"] = "possible_contact"
                         result["motion_feedback"] = "Forward interrupted. Possible contact. " + result["motion_feedback"]
                         self._view_needs_observe = True
+                    if interruption == "REOBSERVE_FORWARD" and batch_risk:
+                        result["forward_batch_risk"] = batch_risk
                     if interruption == "REVIEW_DEPTH_WARNING":
                         result["forward_warning"] = warning
                         if warning.get("clipped_person_region"):

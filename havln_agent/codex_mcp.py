@@ -11,6 +11,10 @@ import sys
 EVIDENCE = {"type": "string", "minLength": 1, "maxLength": 160,
             "description": "One newly visible route cue from the last returned RGB, including its relation to you."}
 
+EVIDENCE_POINT = {"type":"array","minItems":2,"maxItems":2,
+                  "items":{"type":"number","minimum":0,"maximum":1},
+                  "description":"Optional [x,y] on one visible landmark surface in the evidence RGB (0..1). Otherwise record the viewpoint."}
+
 TOOLS = [
     {
         "name": "observe",
@@ -23,7 +27,7 @@ TOOLS = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"evidence": EVIDENCE, "actions": {"type": "array", "items": {"type": "string", "enum": [
+            "properties": {"evidence": EVIDENCE, "evidence_point": EVIDENCE_POINT, "actions": {"type": "array", "items": {"type": "string", "enum": [
                 "TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN"]}}},
             "additionalProperties": False,
         },
@@ -50,7 +54,7 @@ TOOLS = [
                         "MOVE_FORWARD", "STOP",
                     ]},
                 },
-                "evidence": EVIDENCE,
+                "evidence": EVIDENCE, "evidence_point": EVIDENCE_POINT,
                 "person_box": {
                     "type": "array", "minItems": 4, "maxItems": 4,
                     "items": {"type": "number", "minimum": 0, "maximum": 1},
@@ -73,8 +77,8 @@ MAP_TOOLS = [
             "angle_deg": {"type": "number", "minimum": -180, "maximum": 180},
             "distance_m": {"type": "number", "exclusiveMinimum": 0},
             "candidates": {"type": "boolean"}}),
-        (MAP_NAMES[1], "Measured motion, visits and nearest keyframe.", {}),
-        (MAP_NAMES[2], "Small BEV image for this observation.", {}))]
+        (MAP_NAMES[1], "Measured motion, visits, nearest keyframe and visual notes.", {"evidence_text": {"type":"string","minLength":1,"maxLength":80,"description":"Optional text to find earlier mapped evidence across the episode."}}),
+        (MAP_NAMES[2], "Local BEV with numbered visual evidence markers and legend.", {}))]
 
 
 class MCPServer:
@@ -110,7 +114,7 @@ class MCPServer:
             if name == "observe":
                 # Older clients may still send the previously advertised option.
                 include_depth = arguments.get("include_depth")
-                if (arguments.keys() - {"actions", "include_depth", "evidence"} or
+                if (arguments.keys() - {"actions", "include_depth", "evidence", "evidence_point"} or
                         ("include_depth" in arguments and type(include_depth) is not bool) or
                         ("actions" in arguments and not isinstance(arguments["actions"], list))):
                     raise ValueError("observe accepts actions, evidence and optional legacy include_depth")
@@ -124,12 +128,12 @@ class MCPServer:
                     content.append({"type": "image", "mimeType": "image/png", "data": image})
                 return {"content": content, "isError": info.get("status") == "TOOL_ERROR"}
             elif name == "step":
-                if arguments.keys() - {"actions", "person_box", "evidence"}:
+                if arguments.keys() - {"actions", "person_box", "evidence", "evidence_point"}:
                     raise ValueError("step expects actions, optional person_box and optional evidence")
                 with redirect_stdout(sys.stderr):
                     info, rgb_data, depth_data = self.episode.step(
                         arguments.get("actions"), person_box=arguments.get("person_box"),
-                        evidence=arguments.get("evidence"), return_view=True)
+                        evidence=arguments.get("evidence"), evidence_point=arguments.get("evidence_point"), return_view=True)
             else:
                 raise ValueError("Unknown navigation tool: " + str(name))
             content = [{"type": "text", "text": json.dumps(info, ensure_ascii=False)}]

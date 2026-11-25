@@ -18,6 +18,7 @@ from zipfile import ZipFile
 import numpy as np
 from PIL import Image
 
+from .rgbd_map.annotations import anchor_note, visible_notes
 from .pillow_compat import RESAMPLING
 
 from .perception import depth_image_url
@@ -195,7 +196,7 @@ class EpisodeReplay:
             if args.get('evidence') and row.get('origin') != 'budget_guard':
                 self.action_decisions[row.get('step')] = {
                     'evidence': args['evidence'], 'route_cue': args.get('route_cue'),
-                    'observation_id': tool.get('evidence_observation_id')}
+                    'observation_id': (tool.get('result',{}).get('evidence') or {}).get('observation_id',tool.get('evidence_observation_id'))}
         self.events_log = source.lines(episode, 'events.jsonl')
         # Codex CLI JSON events are a separate, ordered model/tool stream.
         # Do not fabricate a cross-stream clock with Habitat action events.
@@ -217,6 +218,28 @@ class EpisodeReplay:
                                 for row in self.steps
                                 if isinstance(row.get('geometry'), dict)
                                 and row['geometry'].get('camera')), None)
+        self.map_notes = []
+        mount = [(self.camera or {}).get(k,0.) for k in ("camera_x","camera_z")]
+        for index,tool in enumerate(self.tools,1):
+            result = tool.get("result",{})
+            event = tool.get("map_note")
+            note = result.get("evidence")
+            if event:
+                note = {k:event[k] for k in ("observation_id","text")}
+                first,sample,number = event["visible_from"],event["sample"],event["id"]
+            elif "map_note" not in tool and isinstance(note,dict) and note.get("text") and note.get("observation_id"):
+                # Older logs have no pixel selection; reconstruct only a viewpoint.
+                returned = result.get("observation_id") or result.get("last_observation_id")
+                if not all(isinstance(v,str) and re.fullmatch(r"obs_[0-9]+",v)
+                           for v in (returned,note["observation_id"])):
+                    continue
+                first = max(int(returned[4:]),int(note["observation_id"][4:])+1)
+                sample,number = None,index
+            else:
+                continue
+            entry = anchor_note(note,self.spatial.get(note["observation_id"],{}),sample,mount,number)
+            if entry:
+                self.map_notes.append((first,entry))
         self.events = source.lines(episode, 'replay/events.jsonl')
         self.precise_order = bool(self.events)
         if not self.events:
@@ -459,10 +482,19 @@ class EpisodeReplay:
             link = self.codex_links.get((row.get('item') or {}).get('id'), {})
             ident = link.get('after_id') or link.get('observation_id')
         spatial = self.spatial.get(ident,{})
+        markers = self._map_markers(spatial)
+        if markers:
+            spatial = dict(spatial,map_evidence=markers)
         return dict(event=ev, record=row, spatial={k:v for k,v in spatial.items() if k not in ('raster','update_evidence')},
                     decision=self.action_decisions.get(ev.get('step')) if kind == 'action' else None,
                     replay_supported=bool(
             row and isinstance(row.get('replay'), dict)) if kind == 'api' else None)
+
+    def _map_markers(self, record):
+        if not record.get("grid_cells"):
+            return []
+        index = int(record["observation_id"][4:])
+        return visible_notes([v for first,v in self.map_notes if first<=index][-128:],record)
 
     @lru_cache(maxsize=8)
     def _bev_labels(self, identifier):
@@ -517,7 +549,7 @@ class EpisodeReplay:
                 with np.load(io.BytesIO(raw),allow_pickle=False) as npz:
                     frame = DepthFrame(npz['depth'],cam,*record['depth_range_m'])
                 cloud = cloud_colors(frame,record,cam)
-            return render(labels,record,channel,before,cloud)
+            return render(labels,record,channel,before,cloud,markers=self._map_markers(record) if channel=="bev" else ())
         raw = self.source.trace(self.episode, 'observations/' + identifier + '.npz')
         if raw is None:
             raise FileNotFoundError('Frame not saved or omitted from compact archive')

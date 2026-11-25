@@ -80,7 +80,7 @@ def cloud_colors(frame,record,camera):
     return rgb
 
 
-def render(labels, record, channel="bev", before=None, cloud=None, *, diagnostics=True):
+def render(labels, record, channel="bev", before=None, cloud=None, *, diagnostics=True, markers=()):
     if cloud is not None:
         rgb,note = cloud,"point returns: blue=low  red=high (-0.5 to 2m)"
     elif record.get("raster_version")==2:
@@ -93,6 +93,14 @@ def render(labels, record, channel="bev", before=None, cloud=None, *, diagnostic
     draw = ImageDraw.Draw(canvas)
     pose = record.get("body")
     scale = 300 / record["grid_cells"]
+    if channel=="bev":
+        for entry in markers:
+            cell = np.asarray(entry["xz_m"])/record["cell_m"]-record["origin_cell"]
+            x,y = cell[0]*scale,300-cell[1]*scale
+            color = "lime" if entry["kind"]=="observed_surface" else "white"
+            draw.rectangle((x-3,y-3,x+3,y+3),outline=color,width=2)
+            draw.text((min(x+4,275),max(0,y-11)),str(entry["id"]),fill=color,
+                      stroke_width=1,stroke_fill="black")
     if pose:
         cell = np.array(pose[:2])/record["cell_m"]-record["origin_cell"]
         x,y = cell[0]*scale,300-cell[1]*scale

@@ -120,7 +120,7 @@ class SpatialMemory:
                         and (self.vo.last is None or self.vo.last[0].index!=last_frame.index)):
                     self.relative, _ = self.vo.match(last_frame,self.frame,flow=True)
                 if self.pose is None and self.index>0:
-                    recovery = self.vo.recover_origin(self.frame,self.relative)
+                    recovery = self.vo.recover_keyframe(self.frame,self.relative)
                     if recovery is not None:
                         self.pose,info = recovery
                         self.quality = "RELIABLE"

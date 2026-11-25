@@ -39,7 +39,16 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   The tool log retains every submission. Route rechecks show the latest note
   and an active map history query can return the last three. The final report
   includes the observed stopping cue or null. These notes inform route review
-  and never enter the RGB-D mapper.
+  and never enter the RGB-D mapper. With a reliable pictured pose, the note
+  gets a numbered viewpoint marker. Optionally supply `evidence_point=[x,y]`
+  (normalized from the top left) on the visible surface of a landmark. A
+  valid, locally consistent depth sample anchors it to the observed surface.
+  A depth hole or silhouette falls back to the viewpoint. A lost pose leaves
+  the note as text only. The active BEV tool returns up to five in-window
+  markers and their text. Use `query_navigation_history(evidence_text="desk")`
+  to search the latest 128 mapped notes across the episode. Replay overlays
+  notes after submission and can recover viewpoint-only markers from older
+  logs containing a reliable pose. A person's marker describes a past sighting.
   Use `observe()` for a fresh view or if the receipt reports a missing view.
   The controller refreshes RGB-D before a tool call's initial forward and checks each
   subsequent forward against the preceding action's new frame. Coherent Depth
@@ -498,7 +507,7 @@ depth map puts an obstacle or height edge inside the next 0.25 m sweep.
 The contact distance, side and source describe the same swept cell(s).
 Historical occupancy alone is advisory (`historical_occupancy` in observations,
 `HISTORICAL_RISK` in queries). A current hazard later in the same step still
-triggers review. An observation can present the warning before the action request. The warning asks Codex to turn toward the usable passage centre and inspect both sides in the new RGB-D view before advancing.
+triggers review. A history-only obstruction or a margin-only contact limits a forward batch to one reviewed step; a risk first seen mid-batch returns the current RGB-D before the next forward. An observation can present the warning before the action request. The warning asks Codex to turn toward the usable passage centre and inspect both sides in the new RGB-D view before advancing.
 If fresh evidence first appears inside a step call, `REVIEW_DEPTH_WARNING`
 returns the unexecuted remainder. A reviewed warning allows one forward step
 subject to the usual live Depth checks. The reported metres are estimated
@@ -551,6 +560,9 @@ multi-scale Hybrid estimator. Only geometrically verified estimates fuse into
 the rolling grid. The initial frame defines the origin. When the initial depth
 cannot support registration, two later depth-backed views can recover that origin
 from its RGB features if their poses also agree with an independent Hybrid fit.
+The same check can reconnect to a previously registered keyframe. After a failed
+short-baseline fit, an image-derived homography can initialize optical flow;
+metric motion still has to pass the RGB-D consensus and overlap checks.
 While the global pose is unavailable, `local_camera_displacement_m` records
 verified adjacent camera translation when measurable. A broad near-floor patch and an independently observed upright surface
 can constrain small pitch and roll drift. A local forward body-obstacle check

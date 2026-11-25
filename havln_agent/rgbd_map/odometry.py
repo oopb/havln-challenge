@@ -121,7 +121,7 @@ class Odometry:
         self.keys = deque(maxlen=max_keys)
         self.last = None
         self.adjacent = None
-        self.origin_features = self.origin_candidate = None
+        self.resection_candidates = {}
 
     def tensor_image(self, frame, exclude):
         o = self.o3d
@@ -129,21 +129,44 @@ class Odometry:
             return o.t.geometry.Image(o.core.Tensor(np.ascontiguousarray(a), device=self.device))
         return o.t.geometry.RGBDImage(image(frame.rgb), image(np.where(exclude,0.,frame.depth).astype("float32")))
 
-    def match(self, a, b, flow=False):
+    def match(self, a, b, flow=False, *, seed_flow=False):
         import cv2
         if a.desc is None or b.desc is None or min(len(a.desc), len(b.desc)) < 12:
             return None, dict(reason="insufficient_features")
         if flow:
             # Only for neighbouring frames. Track static texture across scale
             # and viewpoint change, and reject tracks that fail the return trip.
-            uv,status,err = cv2.calcOpticalFlowPyrLK(a.grey,b.grey,a.uv,None)
-            back,reverse,_ = cv2.calcOpticalFlowPyrLK(b.grey,a.grey,uv,None)
+            source_uv = a.uv
+            anchors = a.anchors
+            guess = None
+            flags = 0
+            if seed_flow:
+                # Estimate image warp from the images alone. It seeds optical
+                # flow only; all SE(3), overlap and residual gates still apply.
+                pairs = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(a.desc,b.desc,k=2)
+                pairs = [m for m,n in pairs if m.distance<.78*n.distance]
+                if len(pairs)<10:
+                    return None,dict(reason="no_flow_seed")
+                H,support = cv2.findHomography(a.uv[[m.queryIdx for m in pairs]],
+                    b.uv[[m.trainIdx for m in pairs]],cv2.RANSAC,2.)
+                if H is None or support.sum()<10:
+                    return None,dict(reason="no_flow_seed")
+                corners = cv2.goodFeaturesToTrack(a.grey,650,.005,4,mask=(a.depth>0).astype("uint8"))
+                if corners is None:
+                    return None,dict(reason="insufficient_features")
+                source_uv = corners.reshape(-1,2)
+                x,y = source_uv.round().astype(int).T
+                anchors = a.xyz(source_uv[:,0],source_uv[:,1],a.depth[y,x])
+                guess = cv2.perspectiveTransform(corners,H).reshape(-1,2)
+                flags = cv2.OPTFLOW_USE_INITIAL_FLOW
+            uv,status,err = cv2.calcOpticalFlowPyrLK(a.grey,b.grey,source_uv,guess,flags=flags)
+            back,reverse,_ = cv2.calcOpticalFlowPyrLK(b.grey,a.grey,uv,source_uv.copy() if flags else None,flags=flags)
             col,row = np.rint(uv).astype(int).T
             h,w = b.depth.shape
             keep = ((status.ravel()>0) & (reverse.ravel()>0) & (err.ravel()<15)
-                    & (np.linalg.norm(back-a.uv,axis=1)<.7)
+                    & (np.linalg.norm(back-source_uv,axis=1)<.7)
                     & (col>=0)&(col<w)&(row>=0)&(row<h))
-            uv,x = uv[keep],a.anchors[keep]
+            uv,x = uv[keep],anchors[keep]
             y = b.xyz(uv[:,0],uv[:,1],b.depth[row[keep],col[keep]])
         else:
             matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
@@ -174,7 +197,7 @@ class Odometry:
             tiles = (uv[keep] * [4/b.depth.shape[1], 4/b.depth.shape[0]]).astype(int)
             return int(keep.sum()), len(np.unique(tiles,axis=0)), float(np.median(err[keep])) if keep.any() else 1.
         count, tiles, residual = quality(seed)
-        stats = dict(features="flow" if flow else "orb", matches=matches, inliers=count, tiles=tiles, residual_m=round(residual,4))
+        stats = dict(features="seeded_flow" if seed_flow else "flow" if flow else "orb", matches=matches, inliers=count, tiles=tiles, residual_m=round(residual,4))
         if count < max(10,.4*matches) or tiles < 4 or residual > .05 or np.linalg.norm(t) > 1.5 or rotation_deg(seed)>85:
             return None, dict(stats, reason="weak_or_implausible_consensus")
         o = self.o3d
@@ -218,18 +241,15 @@ class Odometry:
             pose[:3,:3] = upright
         return pose
 
-    def recover_origin(self, frame, relative):
-        """Resect two depth-backed views into the original RGB, verified by Hybrid VO."""
+    @staticmethod
+    def _resect(frame, anchor):
+        """Estimate anchor_from_camera from current depth and anchor RGB."""
         import cv2
-        if self.last is None or self.last[0].index != 0 or frame.desc is None:
-            return None
-        previous = self.origin_candidate
-        self.origin_candidate = None
-        if self.origin_features is None:
+        if not hasattr(anchor,"resection_features"):
             keys,desc = cv2.ORB_create(nfeatures=850,edgeThreshold=9,fastThreshold=8).detectAndCompute(
-                self.last[0].grey,None)
-            self.origin_features = (np.array([k.pt for k in keys],dtype="float32"),desc)
-        uv,desc = self.origin_features
+                anchor.grey,None)
+            anchor.resection_features = (np.array([k.pt for k in keys],dtype="float32"),desc)
+        uv,desc = anchor.resection_features
         if desc is None or min(len(desc),len(frame.desc))<24:
             return None
         matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
@@ -260,24 +280,42 @@ class Odometry:
         if not np.isfinite(pose).all() or np.min(in_origin[:,2])<=0:
             return None
         xy = pixels[idx].round().astype(int)
-        original_depth = self.last[0].depth[xy[:,1],xy[:,0]]
+        original_depth = anchor.depth[xy[:,1],xy[:,0]]
         measured = original_depth>0
         if measured.sum()>=8 and np.mean(abs(original_depth[measured]-in_origin[measured,2])<.08)<.75:
             return None
-        self.origin_candidate = (frame.index,pose)
-        if previous is None or previous[0]!=frame.index-1 or relative is None:
+        return pose,dict(inliers=len(idx),tiles=len(np.unique(tiles,axis=0)))
+
+    def recover_keyframe(self, frame, relative):
+        previous = self.resection_candidates
+        self.resection_candidates = {}
+        if self.last is None or frame.desc is None:
             return None
-        if rotation_deg(relative)<3 and np.linalg.norm(relative[:3,3])<.03:
-            return None
-        error = np.linalg.inv(previous[1]) @ pose @ relative
-        if rotation_deg(error)>2. or np.linalg.norm(error[:3,3])>.035:
-            return None
-        pose = self.align_to_surfaces(pose,frame)
-        self.last = (frame,pose)
-        self.keys.append(self.last)
-        self.origin_features = self.origin_candidate = None
-        return pose,dict(reason="verified_rgb_origin_resection",matched_key=0,
-                         reference=0,inliers=len(idx),tiles=len(np.unique(tiles,axis=0)))
+        # Recent appearance retrieves candidates; only two independently
+        # resected views of the same anchor plus a Hybrid fit can reconnect.
+        refs = {f.index:(f,p) for f,p in [*self.keys,self.last]}
+        candidates = sorted(refs.values(),key=lambda k:np.mean(abs(k[0].signature-frame.signature)))[:3]
+        for anchor,world_from_anchor in candidates:
+            fit = self._resect(frame,anchor)
+            if fit is None:
+                continue
+            pose,stats = fit
+            self.resection_candidates[anchor.index] = (frame.index,pose)
+            prior = previous.get(anchor.index)
+            if prior is None or prior[0]!=frame.index-1 or relative is None:
+                continue
+            if rotation_deg(relative)<3 and np.linalg.norm(relative[:3,3])<.03:
+                continue
+            error = np.linalg.inv(prior[1]) @ pose @ relative
+            if rotation_deg(error)>2. or np.linalg.norm(error[:3,3])>.035:
+                continue
+            world = self.align_to_surfaces(world_from_anchor @ pose,frame)
+            self.last = (frame,world)
+            self.keys.append(self.last)
+            self.resection_candidates.clear()
+            reason = "verified_rgb_keyframe_resection" if anchor.index else "verified_rgb_origin_resection"
+            return world,dict(stats,reason=reason,matched_key=anchor.index,reference=anchor.index)
+        return None
 
     def locate(self, frame):
         self.adjacent = None  # current optical frame from immediately preceding optical frame
@@ -307,8 +345,12 @@ class Odometry:
         stats = {}
         for ref, anchor in [self.last]+candidates:
             T, info = self.match(ref,frame)
-            if T is None and ref is previous and frame.index-ref.index<=2:
+            if T is None and frame.index-ref.index<=2:
                 T, tracked = self.match(ref,frame,flow=True)
+                if T is None:
+                    T,seeded = self.match(ref,frame,flow=True,seed_flow=True)
+                    if T is not None or seeded.get("inliers",0)>tracked.get("inliers",0):
+                        tracked = seeded
                 if T is not None or tracked.get("inliers",0)>info.get("inliers",0):
                     info = tracked
             if T is None:
@@ -338,6 +380,6 @@ class Odometry:
             if np.linalg.norm(pose[:3,3]-last_key[:3,3])>.40 or rotation_deg(last_key[:3,:3].T @ pose[:3,:3])>20:
                 self.keys.append((frame,pose))
             self.last = (frame,pose)
-            self.origin_candidate = self.origin_features = None
+            self.resection_candidates.clear()
             return pose, "RELIABLE", dict(info, reference=ref.index), (previous,previous_pose)
         return None, "DEGRADED" if stats.get("inliers",0)>=6 else "LOST", stats, None

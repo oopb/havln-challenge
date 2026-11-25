@@ -329,6 +329,16 @@ function renderDetail(detail) {
       const card = mediaCard({kind:'observation', observation_id:spatial.observation_id, sensor:'bev'}, 0);
       card.querySelector('img').alt = '当前观测时刻的俯视地图';
       card.querySelector('figcaption').textContent = spatial.observation_id+' · BEV · '+spatial.quality;
+      if (spatial.map_evidence?.length) {
+        const list = document.createElement('ul');
+        for (const entry of spatial.map_evidence) {
+          const label = document.createElement('li');
+          const kind = entry.kind === 'observed_surface' ? '观测表面' : '观察位置';
+          label.textContent = `#${entry.id} · ${kind} · ${entry.observation_id} · ${entry.text}`;
+          list.append(label);
+        }
+        card.append(list);
+      }
       gallery.append(card);
       if (spatial.raster_version === 2) {
         const select = document.createElement('select');

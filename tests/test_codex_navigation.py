@@ -247,6 +247,70 @@ class CodexEpisodeTests(unittest.TestCase):
         log = [json.loads(line) for line in (ep.directory / "tools.jsonl").read_text().splitlines()]
         self.assertIn(note, [r["result"].get("evidence") for r in log])
 
+    def test_map_evidence_uses_pictured_depth_and_replay_time(self):
+        from havln_agent.rgbd_map.odometry import DepthFrame
+        from havln_agent.rgbd_map.display import encode
+        ep = self.controller
+        ep.spatial_mode = "active"
+        labels = np.zeros((40,40),"uint8")
+        mapper = SimpleNamespace(stamp=0,summary=lambda:None,query=lambda name,**kw:{},
+                                 quality="RELIABLE",raster=labels)
+        def update(rgb,depth,index,stamp):
+            pose = np.eye(4)
+            pose[0,3] = index*.1
+            mapper.frame = DepthFrame(depth,camera(),.2,5.)
+            mapper.record = dict(observation_id="obs_%06d"%index,quality="RELIABLE",
+                body=[index*.1,0,0],world_from_camera=pose.tolist(),grid_cells=40,
+                cell_m=.1,origin_cell=[-20,-20],raster=encode(labels),checkpoint=True)
+            return mapper.record
+        ep.mapper = mapper
+        mapper.update = update
+        server = MCPServer(ep)
+        def call(name,**args):
+            return server._dispatch("tools/call",dict(name=name,arguments=args))["content"]
+        def info(name,**args):
+            return json.loads(call(name,**args)[0]["text"])
+        first = info("observe")["observation_id"]
+        self.assertEqual(info("step",actions=["STOP"],evidence_point=[.5,.5])["status"],"TOOL_ERROR")
+        second = info("observe",evidence="Red cabinet",evidence_point=[.5,.5])["observation_id"]
+        marker = info("query_navigation_history",evidence_text="cabinet")["map_evidence"][0]
+        self.assertEqual((marker["kind"],marker["observation_id"]),("observed_surface",first))
+        np.testing.assert_allclose(marker["xz_m"],[.1625,1.],atol=.001)
+        # Missing depth cannot place a landmark at the centre of a doorway.
+        mapper.frame.depth[6,8] = 0.
+        third = info("observe",evidence="Door beyond",evidence_point=[.5,.5])["observation_id"]
+        parts = call("get_bev_image")
+        marks = json.loads(parts[0]["text"])["markers"]
+        self.assertEqual(parts[1]["mimeType"],"image/png")
+        self.assertEqual(marks[-1]["kind"],"viewpoint")
+        self.assertEqual(marks[-1]["xz_m"],[.2,0])
+        history = EpisodeReplay(ReplaySource(self.tempdir.name),"test-1")
+        for key,count in ((first,0),(second,1),(third,2)):
+            self.assertEqual(len(history._map_markers(history.spatial[key])),count)
+        self.assertEqual(history.frame(third,"bev")[:4],b"\x89PNG")
+
+    def test_advisory_hands_back_rgbd_before_next_queued_forward(self):
+        for hazard_at in (0,1):
+            env = FakeHabitat()
+            ep = CodexEpisode(env,camera(),"1","test",20,Path(self.tempdir.name)/str(hazard_at))
+            ep.spatial_mode = "active"
+            mapper = SimpleNamespace(summary=lambda:None,margin=.02)
+            def update(rgb,depth,index,stamp):
+                mapper.record = dict(observation_id="obs_%06d"%index,quality="RELIABLE",
+                    body=[0.,.25*len(env.actions),0.],moved_m=.25,registration={"reference":index-1},
+                    front=dict(step_state="OBSERVED_FREE",sweep_contact_m=.279,
+                               margin_risk=len(env.actions)==hazard_at))
+                return mapper.record
+            mapper.update = update
+            ep.mapper = mapper
+            ep.observe()
+            result,rgb,depth = ep.step(["MOVE_FORWARD"]*3,return_view=True)
+            self.assertEqual(result["executed"],["MOVE_FORWARD"])
+            self.assertEqual(result["status"],"REOBSERVE_FORWARD")
+            self.assertEqual(result["forward_batch_risk"]["reason"],"safety_margin")
+            self.assertTrue(rgb and depth)
+            self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"],["MOVE_FORWARD"])
+
     def test_unverified_rgbd_displacement_does_not_chain_forwards(self):
         ep = self.controller
         ep.spatial_mode = "active"
@@ -1339,7 +1403,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in replies], [1, 2, 3, 4])
         observe = replies[1]["result"]["tools"][0]
         self.assertEqual(observe["name"], "observe")
-        self.assertEqual(set(observe["inputSchema"]["properties"]), {"actions", "evidence"})
+        self.assertEqual(set(observe["inputSchema"]["properties"]), {"actions", "evidence", "evidence_point"})
         self.assertEqual(set(observe["inputSchema"]["properties"]["actions"]["items"]["enum"]),
                          {"TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN"})
         step_schema = replies[1]["result"]["tools"][1]["inputSchema"]
