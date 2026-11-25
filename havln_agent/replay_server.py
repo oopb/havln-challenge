@@ -23,6 +23,7 @@ from .pillow_compat import RESAMPLING
 from .perception import depth_image_url
 from .simulator_evaluation import interrupted_capture
 from .competition_scoring import official_formula, summarize_run
+from .codex_batch import planned_splits
 
 _SAFE = re.compile(r'^[A-Za-z0-9_.-]+$')
 _HASH = re.compile(r'^[a-f0-9]{64}$')
@@ -308,6 +309,12 @@ class EpisodeReplay:
                         linked['observation_id'] = before
                     if re.fullmatch(r'obs_[0-9]+', after):
                         linked['after_id'] = after
+                frame = result.get('observation_id')
+                if (isinstance(frame, str) and re.fullmatch(r'obs_[0-9]+', frame)
+                        and frame == result.get('last_observation_id', linked.get('after_id'))
+                        and result.get('depth_sent') is True):
+                    linked['returned_observation_id'] = frame
+                    linked['depth_sent'] = True
             links[item_id] = linked
         return links
 
@@ -399,11 +406,10 @@ class EpisodeReplay:
                                 row.get('type') != 'item.completed'):
                             linked = {k: v for k, v in linked.items()
                                       if k not in ('observation_id', 'depth_sent')}
-                        # step() returns receipts, not a new image.
                         if (linked['linked_tool'] == 'step' and
                                 row.get('type') != 'item.completed'):
                             linked = {k: v for k, v in linked.items()
-                                      if k != 'after_id'}
+                                      if k not in ('after_id', 'returned_observation_id', 'depth_sent')}
                         p.update(linked)
             if p.get('observation_id') in self.hit_frames:
                 p['collision_frame'] = True
@@ -655,6 +661,34 @@ def _capture_only_scoring_report(source, episodes):
     )
 
 
+def _episode_outcomes(source, episodes, report):
+    outcomes = {}
+    for split, entry in (report or {}).get('splits', {}).items():
+        for key in ('episodes', 'observed_episodes'):
+            for row in entry.get(key) or []:
+                if not isinstance(row, dict) or 'episode_id' not in row:
+                    continue
+                outcome = outcomes.setdefault(split + '-' + str(row['episode_id']), {})
+                _add_outcome(outcome, row)
+    for episode in episodes:
+        outcome = outcomes.setdefault(episode, {})
+        split = _split_for_episode(episode)
+        if split and len(outcome) < 2:
+            capture = _saved_capture(source, split, episode[len(split) + 1:])
+            if capture:
+                _add_outcome(outcome, capture)
+    return {episode: outcomes[episode] for episode in episodes}
+
+
+def _add_outcome(outcome, row):
+    success = row.get('success')
+    if type(success) in (bool, int, float) and success in (0, 1):
+        outcome['arrived'] = bool(success)
+    count = row.get('collisions_count')
+    if type(count) in (int, float) and math.isfinite(count) and count >= 0:
+        outcome['had_collision'] = count > 0
+
+
 def serve(source_path, host='127.0.0.1', port=8765, metrics_path=None):
     source = ReplaySource(source_path)
     episodes = source.episodes()
@@ -672,18 +706,21 @@ def serve(source_path, host='127.0.0.1', port=8765, metrics_path=None):
             # Episode id in traces is split-episode_id, preserve entire suffix.
             grouped.setdefault(split, []).append(episode_id[len(split)+1:])
     plan = _read_json(source.read('batch_plan.json'), {})
-    if plan.get('architecture') == 'codex_batch_v1' and isinstance(plan.get('selected_episode_ids'), list):
-        split = plan.get('split')
-        grouped[split] = [str(i) for i in plan['selected_episode_ids']]
-        if report and report.get('source') == 'actual_live_habitat_measurements':
-            entry = report.get('splits', {}).get(split)
-            if entry is not None:
-                entry['requested_episodes'] = len(grouped[split])
-                status = _read_json(source.read('batch_status.json'), {})
-                if status.get('split') == split:
-                    entry['failed_episode_ids'] = [str(e['episode_id']) for e in status.get('episodes', [])
-                                                   if e.get('completed') is False]
+    if plan.get('architecture') == 'codex_batch_v1' and ('selected_ids_by_split' in plan or
+                                                          'selected_episode_ids' in plan):
+        status = _read_json(source.read('batch_status.json'), {})
+        for split, ids in planned_splits(plan).items():
+            grouped[split] = [str(i) for i in ids]
+            if report and report.get('source') == 'actual_live_habitat_measurements':
+                entry = report.get('splits', {}).get(split)
+                if entry is not None:
+                    entry['requested_episodes'] = len(ids)
+                    if 'episodes' in status:
+                        entry['failed_episode_ids'] = [str(e['episode_id']) for e in status['episodes']
+                                                       if e.get('split', status.get('split')) == split
+                                                       and e.get('completed') is False]
     scoring = summarize_run(grouped, report, source_name)
+    outcomes = _episode_outcomes(source, episodes, report)
     cache = {}
     assets = Path(__file__).resolve().parents[1] / 'replay_ui'
 
@@ -712,7 +749,7 @@ def serve(source_path, host='127.0.0.1', port=8765, metrics_path=None):
                 parts = [p for p in url.path.split('/') if p]
                 query = parse_qs(url.query)
                 if parts == ['api', 'episodes']:
-                    return self._json(dict(episodes=episodes,
+                    return self._json(dict(episodes=episodes, outcomes=outcomes,
                                            source=str(source.path)))
                 if parts == ['api', 'scoring']:
                     return self._json(scoring)

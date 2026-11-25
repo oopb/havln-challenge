@@ -17,7 +17,7 @@ from PIL import Image
 from .habitat_adapter import read_current_observation, read_planar_pose
 from .perception import Geometry, adapt_observation, depth_image_url
 from .replay_capture import ReplayRecorder
-from .submission_contract import ACTIONS, atomic_json, check_rows
+from .submission_contract import atomic_json, check_rows
 from .simulator_evaluation import SimulatorMetricCapture, publish_run_metrics
 
 
@@ -28,18 +28,19 @@ DEPTH_SEVERITY = {None: 0, "tight_clearance": 1, "margin_only": 2,
 REALIGN_PREDICTIONS = ("approach_confirmed", "narrowing_passage", "occluded_corner")
 FORWARD_INTERRUPTION_FEEDBACK = {
     "FORWARD_BLOCKED": "Depth predicts contact on the next forward step. Observe and leave more room on the indicated side.",
-    "CHECK_LOW_CLEARANCE": "Safety margin only. Realign, or inspect with LOOK_DOWN and observe, then return to level and observe before one forward step.",
+    "CHECK_LOW_CLEARANCE": "Safety margin only. Realign, or inspect the LOOK_DOWN view, then check the returned level view before one forward step.",
     "UNVERIFIED_CLEARANCE": "Depth cannot verify room on the indicated side. Inspect that area. If it remains uncertain, realign before advancing.",
-    "REALIGN_FOR_CLEARANCE": "Leave more room on the tighter side. Realign and observe before advancing.",
+    "REALIGN_FOR_CLEARANCE": "Leave more room on the tighter side. Realign and check the returned view before advancing.",
     "REOBSERVE_FORWARD": "Inspect the current view before continuing forward. Leave clearance and use one step near obstacles.",
-    "REVIEW_DEPTH_WARNING": "Depth memory suggests risk on the next step. Check the near floor or flank, choose a wider line, or continue one step if the view supports it.",
-    "ROUTE_RECHECK": "Possible reversal. Check the next landmark in a fresh view before continuing.",
+    "REVIEW_DEPTH_WARNING": "Turn toward the centre of the usable passage. Check both flanks in the new RGB-D view before advancing.",
+    "ROUTE_RECHECK": "Check the next landmark against your previous travel direction before continuing.",
+    "MOTION_UNVERIFIED": "RGB-D could not verify displacement. Inspect the returned RGB-D for body-width clearance. If the near path is hidden, change view before advancing.",
     "LOW_FORWARD_PROGRESS": "The last forward action made little progress along its heading. Observe, then realign or reroute before trying again.",
     "SHORT_FORWARD_STEP": "The last step fell short. Check for a side slide or a person and choose a wider line if the same approach keeps falling short.",
     "SIDE_SLIDE": "The last forward step slid sideways. Observe the near flank and change the approach before repeating it.",
-    "ALIGN_BEFORE_ENTRY": "The straight approach crowds an opening edge. While outside, stage in front of the middle, turn parallel to the passage, then observe before entering.",
+    "ALIGN_BEFORE_ENTRY": "The straight approach crowds an opening edge. While outside, stage in front of the middle, turn parallel to the passage, and check the returned view before entering.",
     "REVISITED_APPROACH": "You have returned to an earlier approach. Verify the floor, ordered landmarks and intended branch before advancing.",
-    "RESTORE_LEVEL": "Return the camera to level and observe before moving forward.",
+    "RESTORE_LEVEL": "Return the camera to level and inspect the returned view before moving forward.",
     "RECHECK_PERSON": "Inspect the indicated side and approach from a wider line, or observe again if the person moves clear.",
     "NO_VISUAL_PROGRESS": "MOVE_FORWARD left RGB unchanged; choose whether to turn or observe.",
 }
@@ -78,6 +79,7 @@ class CodexEpisode:
         self._last_observed_view = (self._heading_deg, self.pitch_deg)
         self._last_observed_step = None
         self._last_observed_id = None
+        self.route_evidence = []
         self._view_needs_observe = False
         self._last_observed_risk = False
         self._last_observed_gaps = {}
@@ -85,7 +87,7 @@ class CodexEpisode:
         self._previous_forward_blocked = False
         self._previous_forward_short = False
         self._reported_forward_warning = None
-        self._person_refusals = set()
+        self._reported_person_warning = None
         self._junctions = []
         self._last_observed_edge = None
         self._passed_tight_edge = None
@@ -98,6 +100,9 @@ class CodexEpisode:
         self._forward_run_heading = 0.0
         self._forward_run_length = 0
         self._route_recheck_steps = 0
+        self._forward_run_yaw = None
+        self._recheck_heading = None
+        self._recheck_yaw = None
         self._turn_total_deg = 0.0
         self._turn_net_deg = 0.0
         self._recent_stalls = []
@@ -254,32 +259,66 @@ class CodexEpisode:
     def _near_floor_hidden(self, geometry):
         return not self._low_step_covered and geometry.near_surface_at_lower_edge()
 
-    def _blocked_depth_map(self):
+    def _front_depth_map(self):
         if self.spatial_mode != "active" or self.mapper is None or self.pitch_deg != 0:
             return None
         record = self.mapper.record
         if record.get("observation_id") == self.current_id and record.get("quality") == "RELIABLE":
-            front = record.get("front", {})
-            if front.get("step_state") == "BLOCKED":
-                return front
+            return record.get("front")
         return None
 
-    def _forward_warning(self):
-        front = self._blocked_depth_map()
+    def _forward_warning(self, person_box=None, *, include_margin=False):
+        front = self._front_depth_map()
+        if not front or front.get("step_state") != "BLOCKED":
+            if include_margin and front:
+                return self._depth_warning(front, self.camera, False, False, getattr(self.mapper, "margin", 0.))
+            return None
+        if front.get("step_hazard"):
+            front = dict(front, **front["step_hazard"])
+        if front.get("obstacle_source") == "history" and front.get("first_contact_kind", "occupancy") == "occupancy":
+            # Historical occupancy is advisory until corroborated in the current sweep.
+            return self._depth_warning(front, self.camera, False, False) if include_margin else None
+        if front and person_box:
+            left, _, right, bottom = person_box
+            if left == 0 or right == 1 or bottom == 1:
+                midpoint = (left + right) / 2
+                region = "left" if midpoint < .4 else "right" if midpoint > .6 else "center"
+                warning = self._depth_warning(front, self.camera, False, False)
+                warning["clipped_person_region"] = region
+                warning["clipped_edges"] = [edge for edge, cut in (
+                    ("left", left == 0), ("right", right == 1), ("bottom", bottom == 1)) if cut]
+                return warning
         return self._depth_warning(front, self.camera, self._previous_forward_blocked, self._previous_forward_short)
 
     @staticmethod
-    def _depth_warning(front, camera, previously_blocked, short_step):
-        if not front or (previously_blocked and not short_step):
+    def _depth_warning(front, camera, previously_blocked, short_step, margin=0.):
+        if not front:
             return None
-        if front.get("height_edge_within_step"):
+        if front.get("step_state") != "BLOCKED":
+            hit = front.get("sweep_contact_m")
+            if not (front.get("margin_risk") and hit is not None and
+                    camera.forward_step < hit <= camera.forward_step + margin):
+                return None
+            evidence = "mapped_clearance_margin"
+        elif previously_blocked and not short_step and "first_contact_kind" not in front:
+            return None
+        elif front.get("first_contact_kind") == "height_edge" or (
+                "first_contact_kind" not in front and front.get("height_edge_within_step")):
             evidence = "mapped_height_edge"
-        elif front.get("dynamic_m") is not None and front["dynamic_m"] <= camera.forward_step + camera.robot_radius:
+        elif front.get("first_contact_kind") == "dynamic" or ("first_contact_kind" not in front
+                and front.get("dynamic_m") is not None and front["dynamic_m"] <= camera.forward_step + camera.robot_radius):
             evidence = "possible_moving_obstacle"
         else:
             evidence = "mapped_occupancy"
-        return dict(evidence=evidence, estimated_sweep_entry_m=front.get("sweep_contact_m"),
-                    source="rgbd_map", pose="RELIABLE")
+        warning = dict(evidence=evidence, estimated_sweep_entry_m=front.get("sweep_contact_m"),
+                       source="rgbd_map", response="realign_to_passage_center")
+        if evidence in ("mapped_occupancy", "mapped_clearance_margin") and front.get("obstacle_source") == "history":
+            warning.update(evidence="historical_occupancy", response="check_current_view")
+        if front.get("sweep_region"):
+            warning["sweep_region"] = front["sweep_region"]
+        if evidence in ("mapped_occupancy", "mapped_clearance_margin") and front.get("obstacle_source"):
+            warning["nearest_obstacle_source"] = front["obstacle_source"]
+        return warning
 
     def _record_low_view(self, geometry, live):
         self._low_view_depth = (geometry.pitch_deg, geometry.depth)
@@ -297,14 +336,47 @@ class CodexEpisode:
         elif reviewed:
             self._low_blind_risk = None
 
-    def observe(self, *, include_depth=None):
+    def _remember_evidence(self, text):
+        if not isinstance(text, str) or not text.strip() or len(text) > 160:
+            raise ValueError("evidence must be a short visual observation (1-160 characters)")
+        if self._last_observed_id is None:
+            raise ValueError("observe the scene before supplying evidence")
+        note = dict(observation_id=self._last_observed_id, text=text.strip())
+        if not self.route_evidence or self.route_evidence[-1] != note:
+            self.route_evidence.append(note)
+            del self.route_evidence[:-3]
+        return note
+
+    def observe(self, *, actions=None, include_depth=None, evidence=None):
+        arguments = {} if include_depth is None else {"include_depth": include_depth}
+        if evidence is not None:
+            arguments["evidence"] = evidence
+        if actions is not None:
+            arguments["actions"] = actions
+        if actions is not None and (not isinstance(actions, list) or actions):
+            return self._execute_actions("observe", arguments)
         ident = self._start_tool("observe")
+        try:
+            note = self._remember_evidence(evidence) if evidence is not None else None
+        except ValueError as error:
+            info = dict(self.status(), status="TOOL_ERROR", error=str(error))
+            self._end_tool(ident, "observe", arguments, info)
+            return info, None, None
         # Re-render through the public sensor suite; no privileged pose/goal data.
         if not self.done:
             self._refresh_observation()
+        info, rgb, depth = self._observation_payload(include_depth)
+        if note:
+            info["evidence"] = note
+        self._end_tool(ident, "observe", arguments, dict(info, status="OK"))
+        return info, rgb, depth
+
+    def _observation_payload(self, include_depth=None):
+        """Review and encode the current captured frame without acquiring a second observation."""
         frame = Image.fromarray(self.current.rgb)
         buffer = io.BytesIO()
         frame.save(buffer, format="PNG")
+        rgb_data = base64.b64encode(buffer.getvalue()).decode("ascii")
         geometry = Geometry(self.current, self.camera, margin=0.0)
         obstacle = geometry.central_forward_obstruction()
         live = geometry.forward_body_risk()
@@ -387,17 +459,21 @@ class CodexEpisode:
             hint = self._motion_hint(())
             if hint:
                 info["motion_hint"] = hint
-        arguments = {} if include_depth is None else {"include_depth": include_depth}
+        if self._route_recheck_steps:
+            info["route_context"] = self._route_context()
+            if self.route_evidence:
+                info["route_context"]["last_evidence"] = self.route_evidence[-1]
         if self.spatial_mode == "active":
-            warning = self._forward_warning() if not self.done else None
+            warning = self._forward_warning(include_margin=True) if not self.done else None
             if warning:
+                if warning["evidence"] != "historical_occupancy" and opening and opening["action"] == "review_one_step":
+                    info["opening_alignment"] = dict(opening, action="realign")
                 info["forward_warning"] = warning
-                self._reported_forward_warning = (len(self.actions), warning["evidence"])
+                self._reported_forward_warning = (len(self.actions), warning["evidence"], warning.get("sweep_region"))
             summary = self.mapper.summary() if self.mapper else "Spatial: pose=LOST; mapper unavailable."
             if summary and summary != self.last_spatial_summary:
                 info["spatial"] = summary
             self.last_spatial_summary = summary
-        self._end_tool(ident, "observe", arguments, dict(info, status="OK"))
         if stall_inspection:
             self._stall_depth_pending = False
         self._last_observed_view = view
@@ -410,7 +486,7 @@ class CodexEpisode:
             if "swept_clearance_m" in r}
         self._last_observed_opening = opening
         self._last_observed_edge = occluded_side
-        return info, base64.b64encode(buffer.getvalue()).decode("ascii"), depth_data
+        return info, rgb_data, depth_data
 
     def map_query(self, name, arguments):
         ident = self._start_tool(name)
@@ -419,9 +495,31 @@ class CodexEpisode:
             if self.mapper is None:
                 raise ValueError(self.map_error or "mapper unavailable")
             answer = self.mapper.query(name, **arguments)
+            if name == "query_navigation_history" and self.route_evidence:
+                answer["recent_evidence"] = list(self.route_evidence)
             if isinstance(answer, bytes):
                 data = base64.b64encode(answer).decode("ascii")
                 answer = {"pose": self.mapper.quality, "image": "bev"}
+            # The navigation interface reports hazards, measurement limits and geometry.
+            # Keep positive VO and occupancy classifications in the diagnostic record.
+            answer = dict(answer)
+            for key in ("pose", "quality"):
+                if answer.get(key) == "RELIABLE":
+                    del answer[key]
+            if name == "query_local_map":
+                for key in ("state", "step_state"):
+                    if answer.get(key) == "OBSERVED_FREE":
+                        del answer[key]
+                if "free_m" in answer:
+                    answer["observed_prefix_m"] = answer.pop("free_m")
+                if "sides" in answer:
+                    answer["sides"] = {a: state for a, state in answer["sides"].items()
+                                       if state != "OBSERVED_FREE"}
+                if answer.get("map_consistency") == "CONSISTENT":
+                    del answer["map_consistency"]
+                for key in ("unknown", "height_edge_within_step", "margin_risk"):
+                    if answer.get(key) is False:
+                        del answer[key]
             result = dict(answer, observation_id=self.current_id,
                           observation_age_s=round(max(0., time.monotonic()-self.mapper.stamp),2))
         except Exception as error:
@@ -437,7 +535,22 @@ class CodexEpisode:
         if abs(turn_from_run) < 150:
             return False
         self._route_recheck_steps = 2
+        self._recheck_heading = self._forward_run_heading
+        self._recheck_yaw = self._forward_run_yaw
         return True
+
+    def _route_context(self):
+        record = self.mapper.record if self.spatial_mode == "active" and self.mapper else {}
+        current = record.get("observation_id") == self.current_id
+        if (self._recheck_yaw is not None and current and record.get("quality") == "RELIABLE"
+                and record.get("body") is not None):
+            bearing = (self._recheck_yaw - record["body"][2] + 180) % 360 - 180
+            return dict(prior_travel_bearing_deg=round(bearing, 1), source="rgbd_vo")
+        turn = self._heading_deg - self._recheck_heading
+        context = dict(commanded_turn_from_prior_deg=turn, source="turn_history")
+        if not current or record["quality"] != "RELIABLE":
+            context["pose"] = record["quality"] if current else "UNAVAILABLE"
+        return context
 
     def _motion_hint(self, executed):
         """Report local turn history and recent stalled directions."""
@@ -480,6 +593,16 @@ class CodexEpisode:
         return revisited
 
     @staticmethod
+    def forward_motion_feedback(progress, lateral, step):
+        if progress < step * .20:
+            return "LOW_FORWARD_PROGRESS"
+        if progress < step * .90:
+            return "SHORT_FORWARD_STEP"
+        if abs(lateral) > step * .10:
+            return "SIDE_SLIDE"
+        return None
+
+    @staticmethod
     def _registered_forward_poses(before, after, before_id, after_id):
         """Use only direct RGB-D registration across this atomic action."""
         registration = after.get("registration", {})
@@ -499,7 +622,8 @@ class CodexEpisode:
         before_rgb = self.current.rgb if forward else None
         pose_before = read_planar_pose(self.env) if forward and self.spatial_mode == "off" else None
         rgbd_before = self.mapper.record if forward and self.spatial_mode == "active" and self.mapper else None
-        blocked_before = forward and bool(self._blocked_depth_map())
+        frame_before = getattr(self.mapper, "frame", None) if rgbd_before is not None else None
+        blocked_before = forward and (self._front_depth_map() or {}).get("step_state") == "BLOCKED"
         try:
             raw, _, environment_done, info = self.env.step(action)
         except Exception as error:
@@ -538,6 +662,8 @@ class CodexEpisode:
                 "Habitat executed " + action +
                 " but post-action capture failed; episode stopped") from error
         progress = lateral = None
+        local_motion = None
+        local_error = None
         revisited = False
         interruption = None
         if forward:
@@ -549,26 +675,31 @@ class CodexEpisode:
             elif rgbd_before is not None and self.mapper:
                 pose_before, position_after = self._registered_forward_poses(
                     rgbd_before, self.mapper.record, before, self.current_id)
+                if (position_after is None and frame_before is not None and self.pitch_deg == 0
+                        and before == "obs_%06d" % frame_before.index
+                        and self.mapper.record.get("observation_id") == self.current_id):
+                    try:
+                        local_motion = self.mapper.adjacent_level_motion(frame_before)
+                    except Exception as error:
+                        # This optional measurement must not invalidate an executed action.
+                        local_error = type(error).__name__
             if position_after is not None:
                 position, heading = pose_before
                 delta = position_after - position
                 progress = float(delta @ heading)
                 lateral = abs(float(delta[0] * heading[1] - delta[1] * heading[0]))
                 revisited = self._revisited_approach(position, position_after)
-                if progress < self.camera.forward_step * 0.20:
-                    interruption = "LOW_FORWARD_PROGRESS"
-                elif progress < self.camera.forward_step * 0.90:
-                    interruption = "SHORT_FORWARD_STEP"
-                    self._view_needs_observe = True
-                elif lateral > self.camera.forward_step * 0.10:
-                    interruption = "SIDE_SLIDE"
+            elif local_motion is not None:
+                lateral, progress = abs(float(local_motion[0])), float(local_motion[1])
+                self._view_needs_observe = True
+            if progress is not None:
+                interruption = self.forward_motion_feedback(progress, lateral, self.camera.forward_step)
+                if interruption:
                     self._view_needs_observe = True
             elif np.array_equal(before_rgb, observation.rgb):
                 interruption = "NO_VISUAL_PROGRESS"
         if action in VIEW_ACTIONS:
             self._view_needs_observe = True
-        if forward:
-            self._person_refusals.clear()
         if forward or action in ("TURN_LEFT", "TURN_RIGHT"):
             self._passed_tight_edge = None
             self._passed_clipped_flanks.clear()
@@ -588,10 +719,11 @@ class CodexEpisode:
             self._previous_forward_short = rgbd_before is not None and interruption in (
                 "LOW_FORWARD_PROGRESS", "SHORT_FORWARD_STEP", "SIDE_SLIDE")
             heading = self._heading_deg % 360
-            if progress is not None and not interruption:
+            if position_after is not None and not interruption:
                 self._forward_run_length = (self._forward_run_length + 1
-                                            if heading == self._forward_run_heading else 1)
-                self._forward_run_heading = heading
+                                            if heading == self._forward_run_heading % 360 else 1)
+                self._forward_run_heading = self._heading_deg
+                self._forward_run_yaw = rgbd_before["body"][2] if rgbd_before is not None else None
             else:
                 self._forward_run_length = 0
             if not interruption and self._route_recheck_steps:
@@ -616,10 +748,12 @@ class CodexEpisode:
             "input_file": "observations/" + before + ".npz",
             "post_file": "observations/" + self.current_id + ".npz",
         }
+        if local_error:
+            row["local_motion_error"] = local_error
         if progress is not None:
             row["forward_progress_m"] = round(progress, 4)
             if rgbd_before is not None:
-                row["motion_source"] = "rgbd_odometry"
+                row["motion_source"] = "adjacent_rgbd" if local_motion is not None else "rgbd_odometry"
         if interruption == "NO_VISUAL_PROGRESS":
             row["motion_feedback"] = "rgb_unchanged"
         elif interruption == "LOW_FORWARD_PROGRESS":
@@ -643,38 +777,47 @@ class CodexEpisode:
             self.done, self.end_reason = True, "action_budget_exhausted"
         return interruption, progress
 
-    def step(self, requested, person_box=None):
-        ident = self._start_tool("step")
-        args = {"actions": requested}
+    def step(self, requested, person_box=None, *, evidence=None, return_view=False):
+        arguments = {"actions": requested}
+        if evidence is not None:
+            arguments["evidence"] = evidence
+        if person_box is not None:
+            arguments["person_box"] = person_box
+        response = self._execute_actions("step", arguments, return_view=return_view)
+        return response if return_view else response[0]
+
+    def _execute_actions(self, tool, arguments, *, return_view=True):
+        ident = self._start_tool(tool)
+        requested = arguments["actions"]
+        allowed = VIEW_ACTIONS if tool == "observe" else ("MOVE_FORWARD", "STOP")
+        person_box = arguments.get("person_box")
         action_start = len(self.actions)
+        note = None
+        risk_view_id = None
         try:
             if self.done:
                 result = self.status()
                 result["status"] = "ALREADY_DONE"
             else:
                 if (not isinstance(requested, list) or not requested
-                        or any(not isinstance(a, str) or a not in ACTIONS
+                        or any(not isinstance(a, str) or a not in allowed
                                for a in requested)):
-                    raise ValueError("actions must be a non-empty list of six legal action names")
+                    raise ValueError(f"{tool} actions must be a non-empty list drawn from {', '.join(allowed)}")
                 if "STOP" in requested[:-1]:
                     raise ValueError("STOP may only be the final action in a batch")
-                if ("MOVE_FORWARD" in requested
-                        and any(action in VIEW_ACTIONS for action in requested)):
-                    raise ValueError(
-                        "Put TURN/LOOK in a separate step call. Observe and wait for "
-                        "the view before requesting MOVE_FORWARD.")
                 if person_box is not None:
                     if (requested[0] != "MOVE_FORWARD" or not isinstance(person_box, list)
                             or len(person_box) != 4 or not all(type(n) in (int, float) and 0 <= n <= 1 for n in person_box)
                             or person_box[0] >= person_box[2] or person_box[1] >= person_box[3]):
                         raise ValueError("person_box requires a forward action and normalized [left,top,right,bottom]")
-                    args["person_box"] = person_box
                 # A final STOP is reserved for diagnostic budgets under 500,
                 # so their action rows remain valid for the official contract.
                 available = self.remaining if self.max_steps == 500 else max(0, self.remaining - 1)
                 if len(requested) > available and not (
                         len(requested) == self.remaining and requested[-1] == "STOP"):
                     raise ValueError("batch exceeds remaining action budget; reserve final STOP")
+                if "evidence" in arguments:
+                    note = self._remember_evidence(arguments["evidence"])
                 executed = []
                 interruption = None
                 risk = None
@@ -687,6 +830,7 @@ class CodexEpisode:
                     reviewing_forward = False
                     edge = None
                     observe_after_forward = False
+                    pictured_box = None
                     if action == "MOVE_FORWARD":
                         if self.pitch_deg != 0:
                             interruption = "RESTORE_LEVEL"
@@ -712,10 +856,8 @@ class CodexEpisode:
                                 break
                             reviewed_geometry = Geometry(self.current, self.camera, margin=0.0)
                             person_risk = reviewed_geometry.person_pass_risk(person_box)
-                            if person_risk:
-                                interruption = "RECHECK_PERSON"
-                                self._view_needs_observe = True
-                                break
+                            boxed_view = self.current
+                            box_view_id = self.current_id
                         if not executed:
                             # Refresh after time spent in the model call. Later
                             # actions use the immediately preceding step's frame.
@@ -725,11 +867,21 @@ class CodexEpisode:
                                 raise RuntimeError("Could not refresh RGB-D before MOVE_FORWARD") from error
                         geometry = Geometry(self.current, self.camera, margin=0.0)
                         if person_box is not None:
-                            person_risk = geometry.person_pass_risk(person_box)
+                            if person_risk:
+                                person_risk = dict(person_risk, observation_id=box_view_id)
+                            elif (np.array_equal(boxed_view.rgb, self.current.rgb)
+                                  and np.array_equal(boxed_view.depth, self.current.depth)):
+                                pictured_box = person_box
+                            else:
+                                # The box belongs to another image. Only a fresh scene-wide
+                                # proximity check can trigger a request to identify the person again.
+                                if geometry.changed_pass_risk(boxed_view,self.current):
+                                    person_risk = dict(reason="reidentify_in_current_view", observation_id=self.current_id)
                         if person_risk:
                             interruption = "RECHECK_PERSON"
                             self._view_needs_observe = True
                             break
+                        risk_view_id = self.current_id
                         edge = geometry.occluded_side()
                         risk = self._forward_risk(geometry, geometry.forward_body_risk(), edge)
                         prediction = (risk or {}).get("next_step_prediction")
@@ -778,11 +930,16 @@ class CodexEpisode:
                                 interruption = "REOBSERVE_FORWARD"
                                 break
                         observe_after_forward = bool(opening or edge or passed_edge or person_box is not None)
-                        warning = self._forward_warning()
+                        warning = self._forward_warning(pictured_box)
                         if warning:
-                            key = (len(self.actions), warning["evidence"])
-                            if self._reported_forward_warning != key:
+                            key = (len(self.actions), warning["evidence"], warning.get("sweep_region"))
+                            region = warning.get("clipped_person_region")
+                            person_key = (key, region, tuple(warning.get("clipped_edges", ())))
+                            if (self._reported_forward_warning != key or
+                                    (region and self._reported_person_warning != person_key)):
                                 self._reported_forward_warning = key
+                                if region:
+                                    self._reported_person_warning = person_key
                                 interruption = "REVIEW_DEPTH_WARNING"
                                 break
                         tight_forward = tight_forward or observe_after_forward or bool(warning)
@@ -796,6 +953,11 @@ class CodexEpisode:
                         self._passed_tight_edge = "both" if len(flanks) == 2 else next(iter(flanks), None)
                     if interruption:
                         break  # The remaining actions, including STOP, are not executed.
+                    if (action == "MOVE_FORWARD" and progress is None and self.spatial_mode == "active"
+                            and len(executed) < len(requested) and requested[len(executed)] == "MOVE_FORWARD"
+                            and not self.done):
+                        interruption = "MOTION_UNVERIFIED"
+                        break
                     if reviewing_forward and len(executed) < len(requested) and not self.done:
                         interruption = "ROUTE_RECHECK"
                         break
@@ -810,20 +972,28 @@ class CodexEpisode:
                 if (self.spatial_mode == "active" and self.mapper and executed
                         and executed[-1] == "MOVE_FORWARD" and progress is not None
                         and self.mapper.record.get("stationary") is True):
-                    result["spatial"] = "Spatial: pose=RELIABLE; forward displacement %.3fm." % self.mapper.record["moved_m"]
+                    result["spatial"] = "Spatial: measured forward displacement %.3fm." % self.mapper.record["moved_m"]
                 result.update(status=("DONE" if self.done else interruption or "RUNNING"),
                               executed=executed, requested=requested)
+                if (result["status"] == "RUNNING" and executed[-1:] == ["MOVE_FORWARD"]
+                        and self.spatial_mode == "active" and progress is None):
+                    result["motion_feedback"] = "RGB-D could not verify displacement."
                 if interruption:
                     result["skipped_count"] = len(requested) - requested_executed
                     result["motion_feedback"] = FORWARD_INTERRUPTION_FEEDBACK[interruption]
+                    if interruption in ("LOW_FORWARD_PROGRESS", "SHORT_FORWARD_STEP", "SIDE_SLIDE", "NO_VISUAL_PROGRESS"):
+                        result["contact_risk"] = "possible_contact"
+                        result["motion_feedback"] = "Forward interrupted. Possible contact. " + result["motion_feedback"]
+                        self._view_needs_observe = True
                     if interruption == "REVIEW_DEPTH_WARNING":
                         result["forward_warning"] = warning
+                        if warning.get("clipped_person_region"):
+                            result["motion_feedback"] = (
+                                "The person is cut off in the reviewed RGB and depth memory flags this line. "
+                                "Inspect a wider line and verify its near-side clearance before advancing.")
                     if interruption == "RECHECK_PERSON":
-                        heading = self._heading_deg % 360
-                        result["person_risk"] = person_risk
-                        if heading in self._person_refusals:
-                            result["motion_feedback"] = "Same approach is still blocked. Seek a different safe line from outside the gap or retrace to the last junction."
-                        self._person_refusals.add(heading)
+                        result["person_risk"] = {"observation_id": self.current_id, **person_risk}
+                        result["motion_feedback"] = "Forward paused. Check the person and clearance in the latest RGB-D before choosing the next action."
                     if opening and interruption in ("ALIGN_BEFORE_ENTRY", "REOBSERVE_FORWARD"):
                         result["opening_alignment"] = opening
                     if risk is not None:
@@ -837,6 +1007,8 @@ class CodexEpisode:
                 if not self.done:
                     if self._route_recheck_steps:
                         result["route_recheck_steps"] = self._route_recheck_steps
+                    if self._route_recheck_steps or interruption == "ROUTE_RECHECK":
+                        result["route_context"] = self._route_context()
                     hint = self._motion_hint(executed)
                     if hint:
                         result["motion_hint"] = hint
@@ -848,10 +1020,32 @@ class CodexEpisode:
                 result["executed"] = self.actions[action_start:]
                 result["skipped_count"] = max(
                     0, len(requested) - len(result["executed"]))
-        self._end_tool(ident, "step", args, result)
+        rgb = depth = None
+        if (return_view and result["status"] not in ("ALREADY_DONE", "TOOL_ERROR")
+                and (result.get("executed") or (tool == "step" and self.current_id != self._last_observed_id))
+                and (tool == "step" or not self.done)):
+            try:
+                info, rgb, depth = self._observation_payload(arguments.get("include_depth"))
+            except Exception:
+                self._view_needs_observe = True
+                result["view_error"] = ("Final view unavailable." if self.done else
+                                        "View unavailable. Call observe() before moving forward.")
+            else:
+                if risk_view_id is not None and risk_view_id != self.current_id:
+                    # Body clearance describes the pictured frame; motion feedback describes the attempt.
+                    for key in ("near_body_risk", "occluded_side", "opening_alignment"):
+                        result.pop(key, None)
+                if "opening_alignment" in info:
+                    result.pop("opening_alignment", None)  # Use the assessment for the returned RGB-D.
+                result = dict(info, **result)
+        if note:
+            result["evidence"] = note
+        if result.get("route_context") and self.route_evidence:
+            result["route_context"]["last_evidence"] = self.route_evidence[-1]
+        self._end_tool(ident, tool, arguments, result)
         if self.done:
             self.finish()
-        return result
+        return result, rgb, depth
 
     def status(self):
         return {

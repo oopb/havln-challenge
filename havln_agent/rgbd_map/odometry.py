@@ -40,6 +40,38 @@ class DepthFrame:
         v, u = np.indices(self.depth.shape, dtype=np.float32)
         self.points = self.xyz(u, v, self.depth).astype('float32')
 
+    def support_plane(self, camera):
+        """Estimate attitude from a near-floor plane corroborated by an upright surface."""
+        pts = self.points[::4,::4]
+        p = pts[1:-1,1:-1]
+        dx = pts[1:-1,2:]-pts[1:-1,:-2]
+        dy = pts[2:,1:-1]-pts[:-2,1:-1]
+        normals = np.cross(dx,dy)
+        length = np.linalg.norm(normals,axis=2)
+        normals /= np.maximum(length[...,None],1e-10)
+        normals *= np.where(normals[...,1:2]<0,-1.,1.)
+        distance = (normals*p).sum(axis=2)
+        valid = ((p[...,2]>0)&(pts[1:-1,2:,2]>0)&(pts[1:-1,:-2,2]>0)
+                 &(pts[2:,1:-1,2]>0)&(pts[:-2,1:-1,2]>0))
+        supported = (valid&(length>1e-8)&(abs(normals[...,0])<.05)&(normals[...,1]>.70)
+                     &(abs(distance-camera.camera_height)<camera.max_step_height))
+        points = p[supported]
+        if len(points)<24 or np.ptp(points[:,2])<.30 or not (
+                points[:,0].min() < -camera.robot_radius and points[:,0].max() > camera.robot_radius):
+            return None,None
+        angles = np.degrees(np.arctan2(-normals[...,2][supported],normals[...,1][supported]))
+        pitch = np.median(angles)
+        if np.quantile(abs(angles-pitch),.90)>2.:
+            return None,None
+        # A slope alone could imitate camera tilt. A second, vertical surface
+        # with a forward-facing normal independently constrains the pitch axis.
+        radians = np.radians(pitch)
+        alignment = normals[...,1]*np.cos(radians)-normals[...,2]*np.sin(radians)
+        wall = valid&(length>1e-8)&(abs(alignment)<.025)&(abs(normals[...,2])>.5)&(p[...,2]>0)
+        if wall.sum()<24 or np.ptp(p[...,1][wall])<.30:
+            return None,None
+        return float(pitch),float(np.median(distance[supported]))
+
     def xyz(self, u, v, z):
         return np.stack(((u-self.K[0, 2])*z/self.K[0, 0],
                          (v-self.K[1, 2])*z/self.K[1, 1], z), axis=-1)
@@ -62,6 +94,7 @@ class RGBDFrame(DepthFrame):
                 rgb.shape[1] * camera.height != rgb.shape[0] * camera.width):
             raise ValueError("RGB/depth registration unavailable")
         self.index = index
+        self.floor_pitch,self.floor_distance = self.support_plane(camera)
         self.rgb = cv2.resize(rgb, (camera.width, camera.height), interpolation=cv2.INTER_AREA)
         grey = cv2.cvtColor(self.rgb, cv2.COLOR_RGB2GRAY)
         self.grey = grey
@@ -87,6 +120,8 @@ class Odometry:
         self.far = far
         self.keys = deque(maxlen=max_keys)
         self.last = None
+        self.adjacent = None
+        self.origin_features = self.origin_candidate = None
 
     def tensor_image(self, frame, exclude):
         o = self.o3d
@@ -168,14 +203,93 @@ class Odometry:
             return None, dict(stats, reason="hybrid_verification_failed")
         return T, stats
 
+    @staticmethod
+    def align_to_surfaces(pose,frame):
+        if frame.floor_pitch is None:
+            return pose
+        yaw = np.arctan2(pose[0,2],pose[2,2])
+        pitch = np.radians(frame.floor_pitch)
+        cy,sy,cp,sp = np.cos(yaw),np.sin(yaw),np.cos(pitch),np.sin(pitch)
+        upright = np.array([[cy,sy*sp,sy*cp],[0.,cp,-sp],[-sy,cy*sp,cy*cp]])
+        # Only correct small drift in a verified registration. Translation and
+        # heading remain measured; a conflicting surface fit supplies no reset.
+        if rotation_deg(pose[:3,:3].T @ upright)<=3.:
+            pose = pose.copy()
+            pose[:3,:3] = upright
+        return pose
+
+    def recover_origin(self, frame, relative):
+        """Resect two depth-backed views into the original RGB, verified by Hybrid VO."""
+        import cv2
+        if self.last is None or self.last[0].index != 0 or frame.desc is None:
+            return None
+        previous = self.origin_candidate
+        self.origin_candidate = None
+        if self.origin_features is None:
+            keys,desc = cv2.ORB_create(nfeatures=850,edgeThreshold=9,fastThreshold=8).detectAndCompute(
+                self.last[0].grey,None)
+            self.origin_features = (np.array([k.pt for k in keys],dtype="float32"),desc)
+        uv,desc = self.origin_features
+        if desc is None or min(len(desc),len(frame.desc))<24:
+            return None
+        matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+        reverse = matcher.match(desc,frame.desc)
+        pairs = [m for m,n in matcher.knnMatch(frame.desc,desc,k=2)
+                 if m.distance<.75*n.distance and reverse[m.trainIdx].trainIdx==m.queryIdx]
+        if len(pairs)<24:
+            return None
+        xyz = frame.anchors[[m.queryIdx for m in pairs]]
+        pixels = uv[[m.trainIdx for m in pairs]]
+        valid = xyz[:,2]>0
+        xyz,pixels = xyz[valid],pixels[valid]
+        if len(xyz)<24:
+            return None
+        ok,r,t,idx = cv2.solvePnPRansac(xyz,pixels,frame.K,None,iterationsCount=150,
+                                         reprojectionError=1.5,flags=cv2.SOLVEPNP_EPNP)
+        if not ok or len(idx)<max(24,.65*len(pairs)):
+            return None
+        idx = idx.ravel()
+        tiles = (pixels[idx]*[4/frame.depth.shape[1],4/frame.depth.shape[0]]).astype(int)
+        # Reject a small foreground patch or an essentially planar pose ambiguity.
+        spread = np.linalg.svd(xyz[idx]-xyz[idx].mean(axis=0),compute_uv=False)
+        if len(np.unique(tiles,axis=0))<6 or spread[-1]/np.sqrt(len(idx))<.04:
+            return None
+        pose = np.eye(4)
+        pose[:3,:3],pose[:3,3] = cv2.Rodrigues(r)[0],t.ravel()
+        in_origin = transform(xyz[idx],pose)
+        if not np.isfinite(pose).all() or np.min(in_origin[:,2])<=0:
+            return None
+        xy = pixels[idx].round().astype(int)
+        original_depth = self.last[0].depth[xy[:,1],xy[:,0]]
+        measured = original_depth>0
+        if measured.sum()>=8 and np.mean(abs(original_depth[measured]-in_origin[measured,2])<.08)<.75:
+            return None
+        self.origin_candidate = (frame.index,pose)
+        if previous is None or previous[0]!=frame.index-1 or relative is None:
+            return None
+        if rotation_deg(relative)<3 and np.linalg.norm(relative[:3,3])<.03:
+            return None
+        error = np.linalg.inv(previous[1]) @ pose @ relative
+        if rotation_deg(error)>2. or np.linalg.norm(error[:3,3])>.035:
+            return None
+        pose = self.align_to_surfaces(pose,frame)
+        self.last = (frame,pose)
+        self.keys.append(self.last)
+        self.origin_features = self.origin_candidate = None
+        return pose,dict(reason="verified_rgb_origin_resection",matched_key=0,
+                         reference=0,inliers=len(idx),tiles=len(np.unique(tiles,axis=0)))
+
     def locate(self, frame):
+        self.adjacent = None  # current optical frame from immediately preceding optical frame
         if self.last is None:
-            if frame.index != 0 or np.count_nonzero(frame.depth)<32:
+            if frame.index != 0:
                 return None, "LOST", dict(reason="missing_first_frame_anchor"), None
             pose = np.eye(4)
             self.keys.append((frame,pose))
             self.last = (frame,pose)
-            return pose, "RELIABLE", dict(reason="first_frame_origin"), None
+            if np.count_nonzero(frame.depth)<32:
+                return None,"LOST",dict(reason="origin_missing_depth"),None
+            return None, "DEGRADED", dict(reason="first_frame_origin"), None
         previous, previous_pose = self.last
         # Reuse only an adjacent pose previously verified by registration.
         # Frame zero merely defines the origin; textureless starts still have
@@ -184,6 +298,7 @@ class Odometry:
                 np.array_equal(previous.rgb,frame.rgb) and
                 np.array_equal(previous.depth,frame.depth) and
                 np.array_equal(previous.ray_depth,frame.ray_depth)):
+            self.adjacent = np.eye(4)
             self.last = (frame,previous_pose)
             return previous_pose, "RELIABLE", dict(reason="identical_verified_rgbd",
                                                     reference=previous.index), (previous,previous_pose)
@@ -204,6 +319,8 @@ class Odometry:
             pose = anchor @ np.linalg.inv(T)
             if np.array_equal(ref.depth,frame.depth) and np.array_equal(ref.rgb,frame.rgb) and np.allclose(T,np.eye(4),atol=.001):
                 pose = anchor.copy()
+            if ref.index == frame.index-1:
+                self.adjacent = T
             # At a matching historical viewpoint explicitly verify the anchor
             # before accepting a revisit or correcting accumulated drift.
             if ref is previous and candidates:
@@ -216,9 +333,11 @@ class Odometry:
                         pose, info = old @ np.linalg.inv(loop), dict(evidence, matched_key=key.index)
             if ref is not previous:
                 info["matched_key"] = ref.index
+            pose = self.align_to_surfaces(pose,frame)
             last_key = self.keys[-1][1]
             if np.linalg.norm(pose[:3,3]-last_key[:3,3])>.40 or rotation_deg(last_key[:3,:3].T @ pose[:3,:3])>20:
                 self.keys.append((frame,pose))
             self.last = (frame,pose)
+            self.origin_candidate = self.origin_features = None
             return pose, "RELIABLE", dict(info, reference=ref.index), (previous,previous_pose)
         return None, "DEGRADED" if stats.get("inliers",0)>=6 else "LOST", stats, None

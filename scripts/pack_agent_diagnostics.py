@@ -69,7 +69,7 @@ def select_frames(trace, interval):
         call, result = tool.get('call') or {}, tool.get('result') or {}
         # Preserve every RGB frame actually shown to Codex. Otherwise a
         # turn-heavy episode can lose model-seen images in a critical archive.
-        if call.get('tool') == 'observe':
+        if call.get('tool') == 'observe' or (call.get('tool') == 'step' and result.get('depth_sent') is True):
             ident = result.get('observation_id')
             if isinstance(ident, str) and ident.startswith('obs_'):
                 chosen.add(ident)

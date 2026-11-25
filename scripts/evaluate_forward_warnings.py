@@ -81,7 +81,9 @@ def samples(trace, building, rows, map_only):
     low_observations = {}
     for call in read_rows(trace/"tools.jsonl"):
         res = call["result"]
-        if call["call"]["tool"] == "observe" and res.get("pitch_deg", 0) < 0:
+        view_returned = call["call"]["tool"] == "observe" or (
+            call["call"]["tool"] == "step" and res.get("depth_sent") is True)
+        if view_returned and res.get("pitch_deg", 0) < 0:
             low_observations.setdefault(res["executed_actions"], []).append(res["observation_id"])
     low = None
     previous_blocked = False

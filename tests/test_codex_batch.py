@@ -95,6 +95,57 @@ class CodexBatchTests(unittest.TestCase):
             self.assertEqual([r["episode_id"] for r in diagnostic["episodes"]], ["2"])
             self.assertFalse(json.loads((root / "run_status.json").read_text())["success"])
 
+    def test_default_phase1_runs_same_numeric_id_in_both_splits(self):
+        # Real scheduling and aggregation; replace only the Docker/model I/O.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            def child(command, **kwargs):
+                split = command[command.index("--split") + 1]
+                ident = command[command.index("--episode-id") + 1]
+                path = root / "traces" / (split + "-" + ident)
+                completed = (split, ident) != ("val_unseen", "2")
+                self._write(path / "summary.json", {"completed": completed})
+                if completed:
+                    self._write(path / "result.json", {"row": {"episode_id": ident, "actions": ["STOP"]}})
+                process = unittest.mock.MagicMock()
+                process.__enter__.return_value.wait.return_value = 0 if completed else 2
+                return process
+
+            def save(args, destination, payload, tempdir):
+                self._write(root / Path(destination).name, payload)
+
+            def summarize(*args, **kwargs):
+                return SimpleNamespace(stdout=json.dumps(aggregate(root)))
+
+            with patch("scripts.run_codex_batch.preflight"), \
+                 patch("scripts.run_codex_batch.discover_ids", side_effect=lambda args, split:
+                       {"val_seen": [1], "val_unseen": [1, 2]}[split]), \
+                 patch("scripts.run_codex_batch.reserve_output_directory"), \
+                 patch("scripts.run_codex_batch.read_rate_limits", return_value={}), \
+                 patch("scripts.run_codex_batch.subprocess.Popen", side_effect=child), \
+                 patch("scripts.run_codex_batch.subprocess.run"), \
+                 patch("scripts.run_codex_batch.copy_json", side_effect=save), \
+                 patch("scripts.run_codex_batch._docker", side_effect=summarize):
+                self.assertEqual(main(["--phase", "phase1", "--random-episodes", "--seed", "38",
+                                       "--episode-limit", "3", "--batch", "3", "--no-auto-archive",
+                                       "--output-dir", str(root)]), 2)
+
+            def read(name):
+                return json.loads((root / name).read_text())
+
+            self.assertEqual(read("batch_plan.json")["selected_ids_by_split"],
+                             {"val_seen": [1], "val_unseen": [1, 2]})
+            workers = read("batch_worker_results.json")["episodes"]
+            self.assertEqual({k: v["returncode"] for k, v in workers.items()},
+                             {"val_seen-1": 0, "val_unseen-1": 0, "val_unseen-2": 2})
+            self.assertEqual(read("batch_status.json")["completed_episodes"], 2)
+            scores = read("score_metrics.json")["splits"]
+            self.assertEqual(scores["val_seen"]["failed_episode_ids"], [])
+            self.assertEqual(scores["val_unseen"]["failed_episode_ids"], ["2"])
+            for split, count in (("val_seen", 1), ("val_unseen", 2)):
+                self.assertEqual(scores[split]["requested_episodes"], count)
+                self.assertEqual(read(split + ".diagnostic.json")["episodes"][0]["episode_id"], "1")
+
     def test_independent_child_command_and_per_gpu_concurrency(self):
         args = SimpleNamespace(phase="phase2", max_steps=128,
                                timeout_seconds=100, seed=42,
@@ -138,7 +189,7 @@ class CodexBatchTests(unittest.TestCase):
             for mode in ("off", "active", "passive"):
                 args.spatial_mode = mode
                 peaks = {0: 0, 1: 0}
-                results = run_batch(args, "test", list(range(1, 17)), work)
+                results = run_batch(args, [("test", i) for i in range(1, 17)], work)
                 self.assertEqual(len(results), 16)
                 self.assertTrue(all(x["returncode"] == 0 for x in results.values()))
                 expected = 4 if mode == "off" else 2
@@ -175,7 +226,7 @@ class CodexBatchTests(unittest.TestCase):
                     "--split", "val_unseen", "--episode-ids", "17", "4", "--seed", "68",
                     "--no-auto-archive"]
             self.assertEqual(main(only), 0)
-            self.assertEqual(batch.call_args.args[1:3], ("val_unseen", [17, 4]))
+            self.assertEqual(batch.call_args.args[1], [("val_unseen", 17), ("val_unseen", 4)])
             plan = save.call_args_list[0].args[2]
             self.assertEqual(plan["selection_mode"], "explicit")
             self.assertEqual(plan["selected_episode_ids"], [17, 4])

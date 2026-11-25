@@ -80,7 +80,7 @@ def cloud_colors(frame,record,camera):
     return rgb
 
 
-def render(labels, record, channel="bev", before=None, cloud=None):
+def render(labels, record, channel="bev", before=None, cloud=None, *, diagnostics=True):
     if cloud is not None:
         rgb,note = cloud,"point returns: blue=low  red=high (-0.5 to 2m)"
     elif record.get("raster_version")==2:
@@ -99,9 +99,15 @@ def render(labels, record, channel="bev", before=None, cloud=None):
         theta = np.radians(pose[2])
         draw.ellipse((x-3,y-3,x+3,y+3),fill="yellow")
         draw.line((x,y,x+12*np.sin(theta),y-12*np.cos(theta)),fill="yellow",width=3)
-    draw.text((3,300),note,fill="white")
+    draw.text((3,300),note if diagnostics else "pale:observed  orange:hit  pink:moving  blue:path",fill="white")
     draw.line((5,328,5+scale/record["cell_m"],328),fill="white",width=2)
-    draw.text((9+scale/record["cell_m"],317),"1 m   VO "+record["quality"]+"   map "+record.get("map_consistency",{}).get("state","?"),fill="white")
+    caption = "1 m"
+    if diagnostics or record["quality"] != "RELIABLE":
+        caption += "   VO " + record["quality"]
+    consistency = record.get("map_consistency",{}).get("state","?")
+    if diagnostics or consistency == "CONFLICT":
+        caption += "   map " + consistency
+    draw.text((9+scale/record["cell_m"],317),caption,fill="white")
     buf = io.BytesIO()
     canvas.save(buf,format="PNG")
     return buf.getvalue()

@@ -19,7 +19,7 @@ from havln_agent.codex_episode import CodexEpisode
 from havln_agent.codex_stop_guard import stop_decision
 from havln_agent.codex_mcp import MCPServer
 from havln_agent.replay_server import ReplaySource, EpisodeReplay
-from scripts.pack_agent_diagnostics import pack
+from scripts.pack_agent_diagnostics import pack, select_frames
 from scripts.run_codex_episode import (preflight, require_mcp_runtime,
                                        summarize_codex_events, run_codex_cli,
                                        require_fresh_container_output,
@@ -115,17 +115,164 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertNotIn("look_down_for_clearance", metadata)
         self.assertNotEqual(result["content"][1]["data"], result["content"][2]["data"])
 
+    def test_mcp_view_returns_last_captured_rgbd_and_checks_live_depth_before_forward(self):
+        from PIL import Image
+        from havln_agent.perception import depth_image_url
+
+        self.controller.max_steps = 20
+        server = MCPServer(self.controller)
+        def call(name, actions):
+            return server._dispatch("tools/call", {"name": name, "arguments": {"actions": actions}})["content"]
+        count = self.controller.observation_count
+        parts = call("observe", ["TURN_RIGHT", "LOOK_DOWN"])
+        self.assertEqual([p["type"] for p in parts], ["text", "image", "image"])
+        view = json.loads(parts[0]["text"])
+        self.assertEqual(view["executed"], ["TURN_RIGHT", "LOOK_DOWN"])
+        self.assertEqual(view["observation_id"], self.controller.current_id)
+        self.assertEqual(self.controller.observation_count, count + 2)
+        self.assertLess(view["pitch_deg"], 0)
+        decoded = Image.open(io.BytesIO(base64.b64decode(parts[1]["data"])))
+        np.testing.assert_array_equal(np.asarray(decoded), self.controller.current.rgb)
+        self.assertEqual(parts[2]["data"], depth_image_url(self.controller.current, camera()).split(",", 1)[1])
+        self.assertEqual(len(call("observe", ["LOOK_UP"])), 3)
+        self.assertEqual(self.controller._last_observed_step, 3)
+        close = self.env.image()
+        close["depth"].fill(.2)
+        with patch.object(self.env, "get_observations_at", return_value=close):
+            refusal = call("step", ["MOVE_FORWARD"])
+        self.assertEqual(len(refusal), 3)
+        self.assertEqual(json.loads(refusal[0]["text"])["status"], "FORWARD_BLOCKED")
+        self.assertEqual(json.loads(call("step", ["MOVE_FORWARD"])[0]["text"])["executed"], ["MOVE_FORWARD"])
+        self.assertEqual(len(call("step", ["STOP"])), 3)
+        records = [json.loads(line) for line in (self.controller.directory / "tools.jsonl").read_text().splitlines()]
+        self.assertEqual([r["call"]["tool"] for r in records], ["observe", "observe", "step", "step", "step"])
+        self.assertNotIn(parts[1]["data"], json.dumps(records))
+
+    def test_step_returns_only_final_rgbd_and_attributes_the_next_evidence_to_it(self):
+        from PIL import Image
+        from havln_agent.perception import depth_image_url
+
+        ep = self.controller
+        ep.max_steps = 16
+        server = MCPServer(ep)
+        def call(actions, **args):
+            return server._dispatch("tools/call", {"name": "step", "arguments": dict(args, actions=actions)})["content"]
+
+        initial = ep.observation_count
+        parts = call(["MOVE_FORWARD", "MOVE_FORWARD"])
+        self.assertEqual(ep.observation_count, initial + 3)  # One live check and two action frames.
+        self.assertEqual([part["type"] for part in parts], ["text", "image", "image"])
+        receipt = json.loads(parts[0]["text"])
+        self.assertEqual(receipt["executed"], self.env.actions)
+        self.assertEqual(receipt["observation_id"], ep.current_id)
+        rgb = Image.open(io.BytesIO(base64.b64decode(parts[1]["data"])))
+        np.testing.assert_array_equal(np.asarray(rgb), ep.current.rgb)
+        self.assertEqual(parts[2]["data"], depth_image_url(ep.current, ep.camera).split(",", 1)[1])
+        stop = call(["STOP"], evidence="Across the threshold.")
+        terminal = json.loads(stop[0]["text"])
+        self.assertTrue(terminal["done"])
+        self.assertEqual(terminal["evidence"]["observation_id"], receipt["observation_id"])
+        self.assertEqual(terminal["observation_id"], ep.current_id)
+        self.assertEqual(len(stop), 3)
+        self.assertEqual(len(call(["STOP"])), 1)
+
+    def test_zero_motion_depth_refusal_replay_links_only_the_returned_view(self):
+        ep = self.controller
+        args = {"actions": ["MOVE_FORWARD"]}
+        close = self.env.image()
+        close["depth"].fill(.2)
+        with patch.object(self.env, "get_observations_at", return_value=close):
+            reply = MCPServer(ep)._dispatch("tools/call", {"name": "step", "arguments": args})
+        info = json.loads(reply["content"][0]["text"])
+        self.assertEqual(info["executed"], [])
+        self.assertEqual(info["status"], "FORWARD_BLOCKED")
+        item = dict(type="mcp_tool_call", id="blocked", server="havln", tool="step", arguments=args)
+        folder = ep.directory / "codex"
+        folder.mkdir()
+        (folder / "codex_events.jsonl").write_text("".join(
+            json.dumps(dict(type=kind, item=item)) + "\n" for kind in ("item.started", "item.completed")))
+        events = EpisodeReplay(ReplaySource(self.tempdir.name), "test-1").overview()["events"]
+        start, end = [row for row in events if row["kind"] == "codex"]
+        self.assertNotIn("returned_observation_id", start)
+        self.assertEqual(end["returned_observation_id"], info["observation_id"])
+        self.assertNotIn("after_id", end)
+        self.assertIn(info["observation_id"], select_frames(ep.directory, 1000))
+
+    def test_observe_omitted_and_empty_actions_refresh_in_place_and_log_exact_arguments(self):
+        server = MCPServer(self.controller)
+        for count, args in enumerate(({}, {"actions": []}), start=1):
+            reply = server._dispatch("tools/call", {"name": "observe", "arguments": args})
+            self.assertEqual([p["type"] for p in reply["content"]], ["text", "image", "image"])
+            self.assertEqual(json.loads(reply["content"][0]["text"])["observation_id"], "obs_%06d" % count)
+            log = (self.controller.directory / "tools.jsonl").read_text().splitlines()
+            self.assertEqual(json.loads(log[-1])["call"]["args"], args)
+        self.assertEqual(self.env.actions, [])
+
+    def test_failed_turn_image_can_be_recovered_without_reexecuting_turn(self):
+        server = MCPServer(self.controller)
+        with patch.object(self.controller, "_observation_payload", side_effect=OSError("PNG unavailable")):
+            reply = server._dispatch("tools/call", {"name": "observe", "arguments": {"actions": ["TURN_RIGHT"]}})
+        self.assertFalse(reply["isError"])
+        self.assertEqual(len(reply["content"]), 1)
+        receipt = json.loads(reply["content"][0]["text"])
+        self.assertIn("view_error", receipt)
+        self.assertEqual(receipt["executed"], ["TURN_RIGHT"])
+        self.assertEqual(self.controller.step(["MOVE_FORWARD"])["status"], "REOBSERVE_FORWARD")
+        self.controller.observe()
+        self.assertEqual(self.controller.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_route_evidence_is_tied_to_seen_view_and_saved_across_actions(self):
+        ep = self.controller
+        ep.max_steps = 20
+        server = MCPServer(ep)
+        def call(name, **args):
+            reply = server._dispatch("tools/call", {"name": name, "arguments": args})
+            return json.loads(reply["content"][0]["text"])
+        self.assertEqual(call("observe", evidence="bed visible")["status"], "TOOL_ERROR")
+        first = call("observe")
+        turn = call("observe", actions=["TURN_RIGHT"], evidence="Passed the island on the left.")
+        self.assertEqual(turn["evidence"]["observation_id"], first["observation_id"])
+        self.assertNotEqual(turn["evidence"]["observation_id"], turn["observation_id"])
+        self.assertEqual(call("step", actions=["MOVE_FORWARD"], evidence=" ")["executed"], [])
+        note = call("step", actions=["MOVE_FORWARD"], evidence="Doorway on the right.")["evidence"]
+        self.assertEqual(note["observation_id"], turn["observation_id"])
+        ep.spatial_mode = "active"
+        ep.mapper = SimpleNamespace(stamp=0, query=lambda name, **kwargs: {"quality": "LOST"})
+        self.assertEqual(call("query_navigation_history")["recent_evidence"], [turn["evidence"], note])
+        ep.spatial_mode, ep.mapper = "off", None
+        final_view = call("observe")
+        stop = call("step", actions=["STOP"], evidence="Inside the doorway beside the bed.")
+        self.assertTrue(stop["done"])
+        self.assertEqual(stop["evidence"]["observation_id"], final_view["observation_id"])
+        log = [json.loads(line) for line in (ep.directory / "tools.jsonl").read_text().splitlines()]
+        self.assertIn(note, [r["result"].get("evidence") for r in log])
+
+    def test_unverified_rgbd_displacement_does_not_chain_forwards(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        ep.max_steps = 20
+        result = ep.step(["MOVE_FORWARD", "MOVE_FORWARD", "STOP"])
+        self.assertEqual(result["status"], "MOTION_UNVERIFIED")
+        self.assertEqual(result["executed"], ["MOVE_FORWARD"])
+        self.assertEqual(result["skipped_count"], 2)
+        self.assertNotIn("contact_risk", result)
+        single = ep.step(["MOVE_FORWARD"])
+        self.assertEqual(single["status"], "RUNNING")
+        self.assertIn("could not verify displacement", single["motion_feedback"])
+        self.assertNotIn("contact_risk", single)
+        # A separate single-step decision still goes through live depth checks.
+        self.assertEqual(ep.step(["MOVE_FORWARD", "STOP"])["executed"], ["MOVE_FORWARD", "STOP"])
+
     def test_first_observe_at_changed_heading_includes_depth(self):
         server = MCPServer(self.controller)
-        self.controller.step(["TURN_RIGHT"])
-        result = server._dispatch("tools/call", {
-            "name": "observe", "arguments": {"include_depth": False}})
+        args = {"include_depth": False, "actions": ["TURN_RIGHT"]}
+        result = server._dispatch("tools/call", {"name": "observe", "arguments": args})
         self.assertEqual([p["type"] for p in result["content"]], ["text", "image", "image"])
         self.assertEqual(json.loads(result["content"][0]["text"])["depth_reason"],
                          "view_changed")
         receipt = json.loads((self.controller.directory / "tools.jsonl")
                              .read_text().splitlines()[-1])
-        self.assertEqual(receipt["call"]["args"], {"include_depth": False})
+        self.assertEqual(receipt["call"]["args"], args)
 
         repeated = server._dispatch("tools/call", {"name": "observe"})
         self.assertEqual([p["type"] for p in repeated["content"]], ["text", "image", "image"])
@@ -216,10 +363,10 @@ class CodexEpisodeTests(unittest.TestCase):
         invalid = self.env.image()
         invalid["depth"].fill(0)
         for low, allowed in ((invalid, False), (self.env.image(), True)):
-            agent.step(["LOOK_DOWN"])
+            agent.observe(actions=["LOOK_DOWN"])
             with patch.object(self.env, "get_observations_at", return_value=low):
                 agent.observe()
-            agent.step(["LOOK_UP"])
+            agent.observe(actions=["LOOK_UP"])
             with patch.object(self.env, "get_observations_at", return_value=margin):
                 info, _, _ = agent.observe()
                 self.assertNotIn("forward_blocked_by_depth", info)
@@ -234,15 +381,15 @@ class CodexEpisodeTests(unittest.TestCase):
                              Path(self.tempdir.name) / "hidden")
         low = self.env.image()
         low["depth"][-3:, :] = 0.2
-        agent.step(["LOOK_DOWN"])
+        agent.observe(actions=["LOOK_DOWN"])
         with patch.object(self.env, "get_observations_at", return_value=low):
             agent.observe()
-        agent.step(["LOOK_UP"])
+        agent.observe(actions=["LOOK_UP"])
         info, _, _ = agent.observe()
         self.assertEqual(info["near_body_risk"]["source"], "same_stance_low_depth")
         self.assertTrue(info["forward_blocked_by_depth"])
         self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], [])
-        agent.step(["TURN_RIGHT", "TURN_LEFT"])
+        agent.observe(actions=["TURN_RIGHT", "TURN_LEFT"])
         info, _, _ = agent.observe()
         self.assertNotIn("near_body_risk", info)
         self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
@@ -260,10 +407,10 @@ class CodexEpisodeTests(unittest.TestCase):
             raw["depth"] = (0.36 / g.ray_forward).astype(np.float32)
             return raw
 
-        agent.step(["LOOK_DOWN"])
+        agent.observe(actions=["LOOK_DOWN"])
         with patch.object(self.env, "get_observations_at", return_value=wall_at_pitch(agent.pitch_deg)):
             agent.observe()
-        agent.step(["LOOK_UP"])
+        agent.observe(actions=["LOOK_UP"])
         with patch.object(self.env, "get_observations_at", return_value=wall_at_pitch(0)):
             info, _, _ = agent.observe()
             self.assertEqual(info["near_body_risk"]["next_step_prediction"], "approach_confirmed")
@@ -336,9 +483,9 @@ class CodexEpisodeTests(unittest.TestCase):
             info, _, _ = agent.observe()
             self.assertEqual(info["near_body_risk"]["unverified_side"], "right_edge")
             self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "UNVERIFIED_CLEARANCE")
-        agent.step(["LOOK_DOWN"])
+        agent.observe(actions=["LOOK_DOWN"])
         agent.observe()
-        agent.step(["LOOK_UP"])
+        agent.observe(actions=["LOOK_UP"])
         with patch.object(self.env, "get_observations_at", return_value=level):
             info, _, _ = agent.observe()
             self.assertNotIn("unverified_side", info["near_body_risk"])
@@ -355,7 +502,7 @@ class CodexEpisodeTests(unittest.TestCase):
             result = self.controller.step(["MOVE_FORWARD"] * 2)
             self.assertEqual(result["status"], "REALIGN_FOR_CLEARANCE")
             self.assertEqual(result["executed"], [])
-        self.controller.step(["TURN_LEFT"])
+        self.controller.observe(actions=["TURN_LEFT"])
         self.controller.observe()
         self.assertEqual(self.controller.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
 
@@ -384,10 +531,10 @@ class CodexEpisodeTests(unittest.TestCase):
             for _ in range(2):
                 self.assertEqual(agent.observe()[0]["near_body_risk"]["unverified_side"], "left_edge")
                 self.assertEqual(agent.step(forward)["status"], "UNVERIFIED_CLEARANCE")
-            agent.step(["LOOK_DOWN"])
+            agent.observe(actions=["LOOK_DOWN"])
             agent.observe()
             self.assertEqual(agent.step(forward)["status"], "RESTORE_LEVEL")
-            agent.step(["LOOK_UP"])
+            agent.observe(actions=["LOOK_UP"])
             agent.observe()
             patch_info["nearest_forward_m"] = 0.31
             self.assertEqual(agent.step(forward)["status"], "REALIGN_FOR_CLEARANCE")
@@ -422,14 +569,22 @@ class CodexEpisodeTests(unittest.TestCase):
             with patch.object(self.env, "get_observations_at", return_value=at_step):
                 reply = attempt()
                 self.assertEqual(reply["status"], "RECHECK_PERSON")
-                self.assertEqual(reply["person_risk"]["reason"],
-                                 "missing_depth" if at_observe is missing else "passing_margin")
-                self.assertEqual(reply["person_risk"]["region"], "left")
-                self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], [])
+                self.assertEqual(reply["executed"], [])
+                self.assertTrue(reply["depth_sent"])
+                reason = reply["person_risk"]["reason"]
+                if at_step is near and at_observe is not near:
+                    self.assertEqual(reason, "reidentify_in_current_view")
+                else:
+                    self.assertEqual(reason, "missing_depth" if at_observe is missing else "passing_margin")
+                    self.assertEqual(reply["person_risk"]["region"], "left")
+                    self.assertNotEqual(reply["observation_id"], reply["person_risk"]["observation_id"])
+                self.assertEqual(agent._last_observed_id, reply["observation_id"])
+                self.assertFalse(agent._view_needs_observe)
         agent.observe()
         self.assertEqual(attempt()["executed"], ["MOVE_FORWARD"])
         self.assertEqual(json.loads((agent.directory / "tools.jsonl").read_text().splitlines()[-1])["call"]["args"], args)
-        self.assertEqual(attempt()["executed"], [])
+        # A new person box can refer directly to the RGB returned by the previous step.
+        self.assertEqual(attempt()["executed"], ["MOVE_FORWARD"])
         agent.observe()
         self.assertEqual(agent.step(["MOVE_FORWARD"] * 2)["executed"], ["MOVE_FORWARD"] * 2)
         args["person_box"] = [0.8, 0, 0.2, 1]
@@ -443,9 +598,7 @@ class CodexEpisodeTests(unittest.TestCase):
             self.assertEqual(agent.observe()[0]["opening_alignment"], alignment)
             self.assertEqual(agent.step(["MOVE_FORWARD"] * 2)["status"], "ALIGN_BEFORE_ENTRY")
             self.assertEqual(self.env.actions, [])
-        agent.step(["TURN_RIGHT"])
-        self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "REOBSERVE_FORWARD")
-        agent.observe()
+        agent.observe(actions=["TURN_RIGHT"])
         self.assertIn("MOVE_FORWARD", agent.step(["MOVE_FORWARD"])["executed"])
 
     def test_sideways_slide_with_almost_full_forward_progress_stops_batch(self):
@@ -518,7 +671,7 @@ class CodexEpisodeTests(unittest.TestCase):
         pose = SimpleNamespace(position=np.zeros(3), rotation=SimpleNamespace(w=1, x=0, y=0, z=0))
         self.env.get_agent_state = lambda: pose
         self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "LOW_FORWARD_PROGRESS")
-        agent.step(["TURN_RIGHT", "TURN_RIGHT"])
+        agent.observe(actions=["TURN_RIGHT", "TURN_RIGHT"])
         frame = self.env.image()
         frame["depth"][5:9, 9:11] = 0
         with patch.object(self.env, "get_observations_at", return_value=frame):
@@ -526,16 +679,16 @@ class CodexEpisodeTests(unittest.TestCase):
             self.assertEqual(info["near_body_risk"]["unverified_side"], "right_edge")
             self.assertTrue(info["forward_clearance_unknown"])
             self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "UNVERIFIED_CLEARANCE")
-        agent.step(["LOOK_DOWN"])
+        agent.observe(actions=["LOOK_DOWN"])
         agent.observe()  # clear depth on this heading
-        agent.step(["LOOK_UP"])
+        agent.observe(actions=["LOOK_UP"])
         with patch.object(self.env, "get_observations_at", return_value=frame):
             info, _, _ = agent.observe()
             self.assertNotIn("forward_clearance_unknown", info)
             self.assertEqual(agent.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
             # After moving, the previous low view can no longer clear these rays.
             self.assertTrue(agent.observe()[0]["forward_clearance_unknown"])
-            agent.step(["TURN_RIGHT"] * 3)
+            agent.observe(actions=["TURN_RIGHT"] * 3)
             self.assertNotIn("near_body_risk", agent.observe()[0])
 
     def test_batch_stops_at_new_occluding_edge_and_reobserves_after_passing(self):
@@ -567,12 +720,8 @@ class CodexEpisodeTests(unittest.TestCase):
             return raw
 
         with patch.object(self.env, "image", side_effect=image):
-            turn = self.controller.step(["TURN_RIGHT"])
-            self.assertEqual(turn["executed"], ["TURN_RIGHT"])
-            early = self.controller.step(["MOVE_FORWARD"])
-            self.assertEqual(early["status"], "REOBSERVE_FORWARD")
-            self.assertEqual(early["executed"], [])
-            observed, _, depth = self.controller.observe()
+            observed, _, depth = self.controller.observe(actions=["TURN_RIGHT"])
+            self.assertEqual(observed["executed"], ["TURN_RIGHT"])
             self.assertIsNotNone(depth)
             self.assertTrue(observed["forward_blocked_by_depth"])
             reply = self.controller.step(["MOVE_FORWARD"])
@@ -582,10 +731,11 @@ class CodexEpisodeTests(unittest.TestCase):
 
     def test_mcp_rejects_mixed_view_and_forward_batches(self):
         server = MCPServer(self.controller)
-        for actions in (["TURN_RIGHT", "MOVE_FORWARD"], ["MOVE_FORWARD", "LOOK_DOWN"]):
-            with self.subTest(actions=actions):
+        for tool, actions in (("step", ["TURN_RIGHT"]), ("step", ["MOVE_FORWARD", "LOOK_DOWN"]),
+                              ("observe", ["TURN_RIGHT", "MOVE_FORWARD"]), ("observe", ["STOP"])):
+            with self.subTest(tool=tool, actions=actions):
                 result = server._dispatch("tools/call", {
-                    "name": "step", "arguments": {"actions": actions}})
+                    "name": tool, "arguments": {"actions": actions}})
                 self.assertTrue(result["isError"])
                 receipt = json.loads(result["content"][0]["text"])
                 self.assertEqual(receipt["status"], "TOOL_ERROR")
@@ -674,6 +824,78 @@ class CodexEpisodeTests(unittest.TestCase):
                 self.assertEqual(poses(a, dict(b, **changes), a["observation_id"], b["observation_id"]),
                                  (None, None))
 
+    def test_verified_local_slide_stops_batch_even_when_map_is_lost(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        mapper = SimpleNamespace(record={}, frame=None, summary=lambda: None)
+        def update(rgb, depth, index, stamp):
+            mapper.frame = SimpleNamespace(index=index)
+            mapper.record = dict(observation_id="obs_%06d" % index, quality="LOST", body=None)
+            return mapper.record
+        mapper.update = update
+        mapper.adjacent_level_motion = lambda before: np.array([.06, .24])
+        ep.mapper = mapper
+        result, rgb, depth = ep.step(["MOVE_FORWARD"] * 2, return_view=True)
+        self.assertEqual(result["executed"], ["MOVE_FORWARD"])
+        self.assertEqual(result["status"], "SIDE_SLIDE")
+        self.assertEqual(result["contact_risk"], "possible_contact")
+        self.assertTrue(rgb and depth)
+        row = json.loads((ep.directory / "steps.jsonl").read_text())
+        self.assertEqual((row["motion_source"], row["lateral_displacement_m"]), ("adjacent_rgbd", .06))
+        self.assertFalse(ep._junctions)
+        self.assertIsNone(mapper.record["body"])
+
+    def test_endpoint_margin_is_visible_advice_only_on_reliable_observations(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        front = dict(step_state="UNKNOWN", margin_risk=True, sweep_contact_m=.256, sweep_region="left")
+        mapper = SimpleNamespace(record={}, margin=.02, summary=lambda: None)
+        def update(rgb, depth, index, stamp):
+            mapper.record = dict(observation_id="obs_%06d" % index, quality="RELIABLE", front=front)
+            return mapper.record
+        mapper.update = update
+        ep.mapper = mapper
+        view = ep.observe()[0]
+        self.assertEqual(view["forward_warning"]["evidence"], "mapped_clearance_margin")
+        self.assertEqual(view["forward_warning"]["sweep_region"], "left")
+        self.assertNotIn("pose", view["forward_warning"])
+        self.assertEqual(view["forward_warning"]["response"], "realign_to_passage_center")
+        self.assertIsNone(ep._forward_warning())
+        self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+        front["sweep_contact_m"] = .29
+        self.assertIsNone(ep._forward_warning(include_margin=True))
+        front["sweep_contact_m"] = .256
+        mapper.record["quality"] = "LOST"
+        self.assertIsNone(ep._forward_warning(include_margin=True))
+
+    def test_codex_map_queries_expose_measurements_and_warnings_without_positive_verdicts(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        raw = dict(pose="RELIABLE", state="OBSERVED_FREE", step_state="OBSERVED_FREE",
+                   free_m=.35, sides={"-45": "BLOCKED", "45": "OBSERVED_FREE"},
+                   map_consistency="CONSISTENT", unknown=False)
+        ep.mapper = SimpleNamespace(query=lambda name, **kw: raw, stamp=0)
+        server = MCPServer(ep)
+        def query(name):
+            reply = server._dispatch("tools/call", {"name": name, "arguments": {}})
+            self.assertFalse(reply["isError"])
+            return json.loads(reply["content"][0]["text"])
+        answer = query("query_local_map")
+        self.assertEqual(answer["observed_prefix_m"], .35)
+        self.assertEqual(answer["sides"], {"-45": "BLOCKED"})
+        for field in ("pose", "state", "step_state", "map_consistency", "unknown"):
+            self.assertNotIn(field, answer)
+        self.assertEqual(raw["step_state"], "OBSERVED_FREE")
+        raw.update(pose="LOST", step_state="UNKNOWN", map_consistency="CONFLICT")
+        answer = query("query_local_map")
+        self.assertEqual((answer["pose"], answer["step_state"], answer["map_consistency"]),
+                         ("LOST", "UNKNOWN", "CONFLICT"))
+        raw.clear()
+        raw.update(quality="RELIABLE", moved_m=.22)
+        history = query("query_navigation_history")
+        self.assertNotIn("quality", history)
+        self.assertEqual(history["moved_m"], .22)
+
     def test_depth_map_warns_before_action_and_permits_reviewed_forward(self):
         episode = self.controller
         episode.spatial_mode = "active"
@@ -703,9 +925,33 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(episode.step(["MOVE_FORWARD"])["status"], "SHORT_FORWARD_STEP")
         self.assertIn("forward_warning", episode.observe()[0])
         # Reacquiring a changed heading starts a new approach.
-        episode.step(["TURN_RIGHT"])
+        episode.observe(actions=["TURN_RIGHT"])
         self.assertIn("forward_warning", episode.observe()[0])
         self.assertEqual(episode.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_history_only_map_advisory_does_not_hold_clipped_person(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        mapper = SimpleNamespace(record={}, summary=lambda: None)
+        def update(rgb, depth, index, stamp):
+            mapper.record = dict(observation_id="obs_%06d" % index, quality="RELIABLE",
+                                 front=dict(step_state="BLOCKED", sweep_contact_m=.144, obstacle_source="history"))
+            return mapper.record
+        mapper.update = update
+        ep.mapper = mapper
+        first = ep.observe()[0]["forward_warning"]
+        self.assertEqual(first["nearest_obstacle_source"], "history")
+        self.assertNotIn("clipped_edges", first)
+        box = [0., .2, .3, 1.]
+        decision = ep.step(["MOVE_FORWARD"], person_box=box)
+        self.assertEqual(first["evidence"], "historical_occupancy")
+        self.assertEqual(first["response"], "check_current_view")
+        self.assertEqual(decision["executed"], ["MOVE_FORWARD"])
+        for changes in (dict(quality="LOST"), dict(front=dict(step_state="UNKNOWN"))):
+            prior = mapper.record
+            mapper.record = dict(prior, **changes)
+            self.assertIsNone(ep._forward_warning(box))
+            mapper.record = prior
 
     def test_forward_warning_needs_active_current_reliable_occupancy(self):
         episode = self.controller
@@ -738,6 +984,7 @@ class CodexEpisodeTests(unittest.TestCase):
         with patch.object(self.env, "step", side_effect=stationary_step):
             result = self.controller.step(["MOVE_FORWARD"] * 3)
         self.assertEqual(result["status"], "NO_VISUAL_PROGRESS")
+        self.assertEqual(result["contact_risk"], "possible_contact")
         self.assertEqual(result["executed"], ["MOVE_FORWARD"])
         self.assertEqual(result["skipped_count"], 2)
         self.assertFalse(result["done"])
@@ -754,38 +1001,28 @@ class CodexEpisodeTests(unittest.TestCase):
         # Do not create a movement authorization lock after a stall.
         # Turning is allowed even when the RGB is unchanged.
         with patch.object(self.env, "step", side_effect=stationary_step):
-            turning = self.controller.step(["TURN_LEFT"])
+            turning = self.controller.observe(actions=["TURN_LEFT"])[0]
         self.assertEqual(turning["status"], "RUNNING")
         self.assertEqual(turning["executed"], ["TURN_LEFT"])
 
     def test_look_down_then_up_restores_pitch_without_auto_forward(self):
         agent = CodexEpisode(FakeHabitat(), camera(), "1", "test", 12,
                              Path(self.tempdir.name) / "pitchcycle")
-        down = agent.step(["LOOK_DOWN", "LOOK_DOWN"])
+        down, _, depth = agent.observe(actions=["LOOK_DOWN", "LOOK_DOWN"])
         self.assertEqual(down["status"], "RUNNING")
-        self.assertEqual(agent.pitch_deg, -2 * camera().tilt_angle)
-        self.assertNotIn("motion_hint", down)
-        with patch("havln_agent.codex_episode.read_current_observation",
-                   side_effect=lambda env, cam, instruction:
-                   adapt_observation(env.image(), cam)):
-            info, rgb, depth = agent.observe()
-        self.assertTrue(info["depth_sent"])
-        self.assertEqual(info["depth_reason"], "view_changed")
-        self.assertIsNotNone(depth)
         self.assertEqual(agent.current.pitch_deg, -2 * camera().tilt_angle)
-        self.assertEqual(info["pitch_deg"], -2 * camera().tilt_angle)
-        up = agent.step(["LOOK_UP", "LOOK_UP"])
+        self.assertEqual(down["pitch_deg"], agent.pitch_deg)
+        self.assertNotIn("motion_hint", down)
+        self.assertTrue(down["depth_sent"])
+        self.assertEqual(down["depth_reason"], "view_changed")
+        self.assertIsNotNone(depth)
+        up, _, depth = agent.observe(actions=["LOOK_UP", "LOOK_UP"])
         self.assertEqual(up["status"], "RUNNING")
-        self.assertEqual(agent.pitch_deg, 0)
-        self.assertEqual(agent.actions,
-                         ["LOOK_DOWN", "LOOK_DOWN", "LOOK_UP", "LOOK_UP"])
+        self.assertEqual(up["pitch_deg"], 0)
+        self.assertEqual(up["depth_reason"], "view_changed")
+        self.assertIsNotNone(depth)
+        self.assertEqual(agent.actions, ["LOOK_DOWN", "LOOK_DOWN", "LOOK_UP", "LOOK_UP"])
         self.assertNotIn("motion_hint", up)
-        with patch("havln_agent.codex_episode.read_current_observation",
-                   side_effect=lambda env, cam, instruction:
-                   adapt_observation(env.image(), cam)):
-            recovered, _, _ = agent.observe()
-        self.assertEqual(recovered["pitch_deg"], 0.0)
-        self.assertEqual(recovered["depth_reason"], "view_changed")
 
     def test_post_stall_inspection_hint_is_one_shot_with_default_depth(self):
         agent = CodexEpisode(FakeHabitat(), camera(), "1", "test", 32,
@@ -799,9 +1036,10 @@ class CodexEpisodeTests(unittest.TestCase):
             first = agent.step(["MOVE_FORWARD"] * 3)
             self.assertEqual(first["status"], "NO_VISUAL_PROGRESS")
             self.assertEqual(first["executed"], ["MOVE_FORWARD"])
-            # Multiple stalls before inspection share one inspection cue.
+            # A detected stall requires a reviewed view before retry.
             second = agent.step(["MOVE_FORWARD"])
-            self.assertEqual(second["status"], "NO_VISUAL_PROGRESS")
+            self.assertEqual(second["status"], "REOBSERVE_FORWARD")
+            self.assertEqual(second["executed"], [])
         with patch("havln_agent.codex_episode.read_current_observation",
                    side_effect=lambda env, cam, instruction:
                    adapt_observation(initial, cam)):
@@ -855,11 +1093,7 @@ class CodexEpisodeTests(unittest.TestCase):
             return raw, 0., action == "STOP", {}
         with patch.object(agent.env, "step", side_effect=blocked):
             agent.step(["MOVE_FORWARD"])
-        agent.step(["LOOK_DOWN"])
-        with patch("havln_agent.codex_episode.read_current_observation",
-                   side_effect=lambda env, cam, instruction:
-                   adapt_observation(env.image(), cam)):
-            info, _, depth = agent.observe()
+        info, _, depth = agent.observe(actions=["LOOK_DOWN"])
         self.assertEqual(info["pitch_deg"], -camera().tilt_angle)
         self.assertTrue(info["depth_sent"])
         self.assertEqual(info["depth_reason"], "post_stall_inspection")
@@ -872,7 +1106,7 @@ class CodexEpisodeTests(unittest.TestCase):
             return before, 0., action == "STOP", {}
         with patch.object(self.env, "step", side_effect=stationary_step), \
              patch.object(self.env, "get_observations_at", return_value=before):
-            self.controller.step(["TURN_LEFT", "TURN_RIGHT"])
+            self.controller.observe(actions=["TURN_LEFT", "TURN_RIGHT"])
             self.controller.observe()
             # One MOVE_FORWARD uses the last non-STOP action; reserved STOP
             # is still appended by the pre-existing budget guard.
@@ -886,11 +1120,11 @@ class CodexEpisodeTests(unittest.TestCase):
         agent = CodexEpisode(FakeHabitat(), camera(), "1", "test", 128,
                              Path(self.tempdir.name) / "circle")
         for count in (3, 9, 6):
-            reply = agent.step(["TURN_LEFT"] * count)
+            reply = agent.observe(actions=["TURN_LEFT"] * count)[0]
             self.assertEqual(reply["status"], "RUNNING")
         self.assertEqual(reply["motion_hint"]["turn_total_deg"], 270)
         self.assertEqual(reply["motion_hint"]["turn_net_deg"], -270)
-        reply = agent.step(["TURN_LEFT"] * 6)
+        reply = agent.observe(actions=["TURN_LEFT"] * 6)[0]
         self.assertEqual(reply["motion_hint"]["turn_total_deg"], 360)
         self.assertEqual(reply["motion_hint"]["turn_net_deg"], -360)
         self.assertEqual(agent.actions, ["TURN_LEFT"] * 24)
@@ -899,9 +1133,9 @@ class CodexEpisodeTests(unittest.TestCase):
     def test_opposite_turns_count_even_when_net_zero(self):
         agent = CodexEpisode(FakeHabitat(), camera(), "1", "test", 128,
                              Path(self.tempdir.name) / "cancel")
-        first = agent.step(["TURN_LEFT"] * 9)
+        first = agent.observe(actions=["TURN_LEFT"] * 9)[0]
         self.assertNotIn("motion_hint", first)
-        second = agent.step(["TURN_RIGHT"] * 9)
+        second = agent.observe(actions=["TURN_RIGHT"] * 9)[0]
         self.assertEqual(second["motion_hint"]["turn_total_deg"], 270)
         self.assertEqual(second["motion_hint"]["turn_net_deg"], 0)
         self.assertEqual(second["executed"], ["TURN_RIGHT"] * 9)
@@ -909,14 +1143,14 @@ class CodexEpisodeTests(unittest.TestCase):
     def test_long_turn_batch_reports_turns_before_a_separate_forward(self):
         agent = CodexEpisode(FakeHabitat(), camera(), "1", "test", 128,
                              Path(self.tempdir.name) / "batchturn")
-        reply = agent.step(["TURN_LEFT"] * 15)
+        reply = agent.observe(actions=["TURN_LEFT"] * 15)[0]
         self.assertEqual(reply["status"], "RUNNING")
         self.assertEqual(reply["motion_hint"]["batch_turn_total_deg"], 225)
         self.assertEqual(reply["motion_hint"]["batch_turn_net_deg"], -225)
         agent.observe()
         self.assertEqual(agent.step(["MOVE_FORWARD"])["status"], "RUNNING")
         # The forward has a different RGB, so current-place turn counts reset.
-        again = agent.step(["TURN_LEFT"])
+        again = agent.observe(actions=["TURN_LEFT"])[0]
         self.assertNotIn("motion_hint", again)
 
     def test_possible_reversal_requires_fresh_views_and_two_single_forwards(self):
@@ -927,19 +1161,23 @@ class CodexEpisodeTests(unittest.TestCase):
         with patch("havln_agent.codex_episode.read_planar_pose", side_effect=poses * 2):
             self.assertEqual(agent.step(["MOVE_FORWARD"] * 2)["status"], "RUNNING")
 
-        self.assertEqual(agent.step(["TURN_LEFT"] * 9)["status"], "RUNNING")
-        reverse = agent.step(["TURN_LEFT"] * 3)
+        self.assertEqual(agent.observe(actions=["TURN_LEFT"] * 9)[0]["status"], "RUNNING")
+        reverse = agent.observe(actions=["TURN_LEFT"] * 3)[0]
         self.assertEqual(reverse["status"], "ROUTE_RECHECK")
         self.assertEqual(reverse["executed"], ["TURN_LEFT"] * 3)
         self.assertEqual(reverse["skipped_count"], 0)
         self.assertEqual(reverse["route_recheck_steps"], 2)
+        self.assertEqual(reverse["route_context"], dict(commanded_turn_from_prior_deg=-180,
+                                                      source="turn_history", pose="UNAVAILABLE"))
 
         with patch("havln_agent.codex_episode.read_planar_pose", side_effect=poses * 4):
             for remaining in (1, 0):
-                wait = agent.step(["MOVE_FORWARD"] * 3)
-                self.assertEqual(wait["status"], "ROUTE_RECHECK")
-                self.assertEqual(wait["executed"], [])
-                agent.observe()
+                if remaining == 0:  # The first move used the view returned by the reverse turn.
+                    wait = agent.step(["MOVE_FORWARD"] * 3)
+                    self.assertEqual(wait["status"], "ROUTE_RECHECK")
+                    self.assertEqual(wait["executed"], [])
+                    info = agent.observe()[0]
+                    self.assertEqual(info["route_context"], reverse["route_context"])
                 checked = agent.step(["MOVE_FORWARD"] * 3)
                 self.assertEqual(checked["executed"], ["MOVE_FORWARD"])
                 self.assertEqual(checked["skipped_count"], 2)
@@ -947,6 +1185,38 @@ class CodexEpisodeTests(unittest.TestCase):
             resumed = agent.step(["MOVE_FORWARD"] * 2)
         self.assertEqual(resumed["status"], "RUNNING")
         self.assertEqual(resumed["executed"], ["MOVE_FORWARD"] * 2)
+
+    def test_reversal_bearing_uses_reliable_rgbd_headings_and_survives_first_new_forward(self):
+        ep = self.controller
+        ep.max_steps = 50
+        ep.spatial_mode = "active"
+        mapper = SimpleNamespace(record={}, summary=lambda: None)
+        def update(rgb, depth, index, stamp):
+            count = self.env.actions.count("MOVE_FORWARD")
+            turned = "TURN_LEFT" in self.env.actions
+            yaw = 177 if turned else 9
+            def travel(steps, degrees):
+                angle = np.deg2rad(degrees)
+                return steps * .25 * np.array([np.sin(angle), np.cos(angle)])
+            position = travel(min(2, count), 9) + travel(max(0, count - 2), 177)
+            mapper.record = dict(observation_id="obs_%06d" % index, quality="RELIABLE",
+                                 body=[*position, yaw], moved_m=.25, registration={"reference": index-1})
+            return mapper.record
+        mapper.update = update
+        ep.mapper = mapper
+        ep.observe()
+        self.assertEqual(ep.step(["MOVE_FORWARD"] * 2)["status"], "RUNNING")
+        reverse = ep.observe(actions=["TURN_LEFT"] * 12)[0]
+        cue = {"source": "rgbd_vo", "prior_travel_bearing_deg": -168.0}
+        self.assertEqual(reverse["route_context"], cue)
+        reviewed = ep.step(["MOVE_FORWARD"])
+        self.assertEqual(reviewed["executed"], ["MOVE_FORWARD"])
+        self.assertEqual(reviewed["route_context"], cue)
+        mapper.record["quality"] = "LOST"
+        self.assertEqual(ep._route_context(), dict(commanded_turn_from_prior_deg=-180,
+                                                   source="turn_history", pose="LOST"))
+        mapper.record.update(quality="RELIABLE", observation_id="stale")
+        self.assertNotIn("prior_travel_bearing_deg", ep._route_context())
 
     def test_low_depth_view_suppresses_cue_only_until_first_forward_step(self):
         env = FakeHabitat()
@@ -958,16 +1228,11 @@ class CodexEpisodeTests(unittest.TestCase):
             info, _, _ = agent.observe()
         self.assertTrue(info["look_down_for_clearance"])
 
-        agent.step(["LOOK_DOWN"])
-        low, _, depth = agent.observe()
+        low, _, depth = agent.observe(actions=["LOOK_DOWN"])
         self.assertLess(low["pitch_deg"], 0)
         self.assertIsNotNone(depth)
-        agent.step(["LOOK_UP"])
-        early = agent.step(["MOVE_FORWARD"])
-        self.assertEqual(early["status"], "REOBSERVE_FORWARD")
-        self.assertEqual(early["executed"], [])
-        with patch.object(env, "get_observations_at", return_value=close):
-            level, _, depth = agent.observe()
+        with patch.object(env, "image", return_value=close):
+            level, _, depth = agent.observe(actions=["LOOK_UP"])
         self.assertEqual(level["pitch_deg"], 0)
         self.assertIsNotNone(depth)
         self.assertNotIn("look_down_for_clearance", level)
@@ -988,21 +1253,22 @@ class CodexEpisodeTests(unittest.TestCase):
             first = agent.step(["MOVE_FORWARD"] * 3)
             self.assertEqual(first["status"], "NO_VISUAL_PROGRESS")
             self.assertEqual(first["motion_hint"]["recent_stall_directions_deg"], [0])
-            turned = agent.step(["TURN_RIGHT", "TURN_RIGHT"])
+            turned = agent.observe(actions=["TURN_RIGHT", "TURN_RIGHT"])[0]
             self.assertEqual(turned["motion_hint"]["recent_stall_directions_deg"], [-30])
             agent.observe()
             second = agent.step(["MOVE_FORWARD"] * 2)
             self.assertEqual(second["status"], "NO_VISUAL_PROGRESS")
             self.assertEqual(second["motion_hint"]["recent_stall_directions_deg"],
                              [-30, 0])
-        # A changing RGB clears short-term local obstacle attempts.
+        # Review the view before moving again after the detected stall.
+        agent.observe()
         cleared = agent.step(["MOVE_FORWARD"])
         self.assertEqual(cleared["status"], "RUNNING")
         self.assertNotIn("motion_hint", cleared)
         self.assertEqual(len(agent.actions), 5)
 
     def test_tiny_normal_actions_do_not_add_motion_hint_or_change_export(self):
-        first = self.controller.step(["TURN_LEFT"])
+        first = self.controller.observe(actions=["TURN_LEFT"])[0]
         self.assertNotIn("motion_hint", first)
         self.controller.observe()
         last = self.controller.step(["MOVE_FORWARD"] * 2)
@@ -1012,7 +1278,7 @@ class CodexEpisodeTests(unittest.TestCase):
                          ["TURN_LEFT", "MOVE_FORWARD", "MOVE_FORWARD", "STOP"])
 
     def test_ordered_batch_and_reserved_stop_produce_legal_export(self):
-        self.controller.step(["TURN_LEFT"])
+        self.controller.observe(actions=["TURN_LEFT"])
         self.controller.observe()
         first = self.controller.step(["MOVE_FORWARD"])
         self.assertEqual(first["status"], "RUNNING")
@@ -1073,7 +1339,11 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in replies], [1, 2, 3, 4])
         observe = replies[1]["result"]["tools"][0]
         self.assertEqual(observe["name"], "observe")
-        self.assertEqual(observe["inputSchema"]["properties"], {})
+        self.assertEqual(set(observe["inputSchema"]["properties"]), {"actions", "evidence"})
+        self.assertEqual(set(observe["inputSchema"]["properties"]["actions"]["items"]["enum"]),
+                         {"TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN"})
+        step_schema = replies[1]["result"]["tools"][1]["inputSchema"]
+        self.assertEqual(set(step_schema["properties"]["actions"]["items"]["enum"]), {"MOVE_FORWARD", "STOP"})
         content = replies[2]["result"]["content"]
         self.assertEqual([p["type"] for p in content], ["text", "image", "image"])
         self.assertEqual([p["mimeType"] for p in content[1:]], ["image/png", "image/png"])
@@ -1120,7 +1390,7 @@ class CodexEpisodeTests(unittest.TestCase):
                    side_effect=lambda env, cam, instruction:
                    adapt_observation(env.image(), cam)):
             received, _, _ = self.controller.observe(include_depth=True)
-        self.controller.step(["TURN_LEFT", "STOP"])
+        self.controller.step(["STOP"])
         folder = self.controller.directory / "codex"
         folder.mkdir()
         events = [
@@ -1140,11 +1410,11 @@ class CodexEpisodeTests(unittest.TestCase):
             {"type": "item.started", "item": {
                 "type": "mcp_tool_call", "id": "item_step",
                 "server": "havln", "tool": "step",
-                "arguments": {"actions": ["TURN_LEFT", "STOP"]}}},
+                "arguments": {"actions": ["STOP"]}}},
             {"type": "item.completed", "item": {
                 "type": "mcp_tool_call", "id": "item_step",
                 "server": "havln", "tool": "step",
-                "arguments": {"actions": ["TURN_LEFT", "STOP"]}}},
+                "arguments": {"actions": ["STOP"]}}},
         ]
         raw_path = folder / "codex_events.jsonl"
         raw_path.write_text("".join(json.dumps(row) + "\n" for row in events))
@@ -1158,7 +1428,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertTrue(items[2]["depth_sent"])
         self.assertEqual(items[3]["observation_id"],
                          received["observation_id"])
-        self.assertEqual(items[4]["after_id"], "obs_000003")
+        self.assertEqual(items[4]["after_id"], "obs_000002")
         self.assertEqual(view.frame(received["observation_id"])[:8],
                          bytes([137, 80, 78, 71, 13, 10, 26, 10]))
         result = view.detail(view.habitat_event_count + 2)["record"]
@@ -1166,6 +1436,31 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertTrue(image["data_omitted_from_viewer"])
         self.assertNotIn("data", image)
         self.assertIn("raw-encoded-image-data", raw_path.read_text())
+
+    def test_replay_links_model_seen_turn_frame_only_on_completion(self):
+        self.controller.max_steps = 32
+        server = MCPServer(self.controller)
+        events = []
+        for i in range(6):
+            args = {"actions": ["TURN_LEFT"]}
+            reply = server._dispatch("tools/call", {"name": "observe", "arguments": args})
+            ident = json.loads(reply["content"][0]["text"])["observation_id"]
+            item = dict(type="mcp_tool_call", id=str(i), server="havln", tool="observe", arguments=args)
+            events.extend([dict(type="item.started", item=item), dict(type="item.completed", item=item)])
+            if i == 3:
+                middle = ident
+        self.controller.step(["STOP"])
+        folder = self.controller.directory / "codex"
+        folder.mkdir()
+        (folder / "codex_events.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
+        view = EpisodeReplay(ReplaySource(self.tempdir.name), "test-1")
+        linked = [row for row in view.overview()["events"] if row["kind"] == "codex"]
+        self.assertNotIn("returned_observation_id", linked[6])
+        self.assertNotIn("after_id", linked[6])
+        self.assertNotIn("observation_id", linked[6])
+        self.assertEqual(linked[7]["observation_id"], middle)
+        self.assertTrue(linked[7]["depth_sent"])
+        self.assertIn(middle, select_frames(self.controller.directory, 1000))
 
     def test_codex_image_link_fails_closed_on_mismatched_action_arguments(self):
         self.controller.step(["STOP"])
@@ -1368,18 +1663,22 @@ class CodexEpisodeTests(unittest.TestCase):
     def test_critical_archive_includes_every_model_observed_frame(self):
         root = Path(self.tempdir.name) / "observed-run"
         agent = CodexEpisode(self.env, camera(), "1", "test", 100, root)
-        agent.step(["TURN_LEFT"] * 10)
+        agent.observe(actions=["TURN_LEFT"] * 10)
         with patch("havln_agent.codex_episode.read_current_observation",
                    side_effect=lambda env, cam, instruction:
                    adapt_observation(env.image(), cam)):
             info, _, _ = agent.observe()
-        agent.step(["TURN_LEFT"] * 20)
+        agent.observe(actions=["TURN_LEFT"] * 20)
         agent.finish()
         archive = root / "diagnostic.zip"
         pack(root, archive, frames="critical")
-        with ZipFile(archive) as zipped:
-            self.assertIn("observed-run/traces/test-1/observations/" +
-                          info["observation_id"] + ".npz", zipped.namelist())
+        source = ReplaySource(archive)
+        self.addCleanup(source.zip.close)
+        archived = EpisodeReplay(source, "test-1")
+        original = EpisodeReplay(ReplaySource(root), "test-1")
+        for sensor in ("rgb", "depth"):
+            self.assertEqual(archived.frame(info["observation_id"], sensor),
+                             original.frame(info["observation_id"], sensor))
 
     def test_episode_instruction_is_loaded_from_dataset_once_before_codex(self):
         args = SimpleNamespace(docker_bin="docker", container="havln-cma",
@@ -1414,10 +1713,12 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertIn("Keep a safe gap", PROMPT)
         self.assertIn("keep moving when clear", PROMPT)
         self.assertIn("Follow landmarks in order", PROMPT)
+        self.assertIn("turn toward the centre of the usable passage on the instructed route before the next forward", PROMPT)
         self.assertIn("unverified_side", PROMPT)
         self.assertIn("occluded_side", PROMPT)
         self.assertIn(
-            "Before STOP, confirm the exact stopping place and that the last required route segment is complete. "
+            "At a plausible endpoint, check the required stopping position from your current stance. "
+            "Once the final movement and position are confirmed, stop there even if optional scenery or activities differ. "
             "If asked to stop atop the final set of stairs, verify you have crossed that set and are on its "
             "top landing. An earlier landing is insufficient.", PROMPT.split("\n\n"))
         self.assertIn("magenta=invalid", PROMPT)
@@ -1426,21 +1727,21 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertIn("favor longer MOVE_FORWARD batches ending before turns, branches or counted landmarks", PROMPT)
         self.assertIn("Count repeated landmarks from the specified end", PROMPT)
         self.assertIn("person_box from current RGB", PROMPT)
-        self.assertIn("take one MOVE_FORWARD, then observe again", PROMPT)
-        self.assertIn("turn about 90 degrees in place, observe, and follow the next edge straight", PROMPT)
+        self.assertIn("take one MOVE_FORWARD, then inspect the returned frame", PROMPT)
+        self.assertIn("resume the unfinished segment toward the next unverified landmark", PROMPT)
         self.assertIn("Never squeeze through to test the gap, even without a warning", PROMPT)
         self.assertIn("parallel to the furniture edge", PROMPT)
         self.assertIn("Do not cut diagonally across a doorway", PROMPT)
         self.assertIn("until the whole body has cleared the corner or door frame", PROMPT)
-        self.assertIn("Each observe() returns RGB and Depth together", PROMPT)
+        self.assertIn("Both observe and step return RGB and matching Depth", PROMPT)
         self.assertNotIn("include_depth", PROMPT)
-        self.assertIn("Turn in place, observe at the new heading", PROMPT)
+        self.assertIn("check both returned images at the new heading", PROMPT)
         self.assertIn("Check left and right clearance, the nearest corner, and the floor ahead", PROMPT)
-        self.assertIn("LOOK_DOWN once and observe the low RGB-D view", PROMPT)
+        self.assertIn("LOOK_DOWN once and inspect the returned low RGB-D view", PROMPT)
         self.assertIn("Look down again only if it can reveal missing evidence", PROMPT)
         self.assertIn("Missing or invalid Depth leaves the affected clearance unknown", PROMPT)
         self.assertIn("matching LOOK_UP actions", PROMPT)
-        self.assertIn("call observe and wait for its result", PROMPT)
+        self.assertIn("pass TURN/LOOK actions to observe", PROMPT)
         self.assertIn("short turn batches", PROMPT)
         self.assertIn("If ROUTE_RECHECK appears", PROMPT)
         self.assertIn("If forward_blocked_by_depth appears", PROMPT)

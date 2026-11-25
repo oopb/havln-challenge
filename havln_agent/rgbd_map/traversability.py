@@ -73,12 +73,38 @@ def corridor(grid, labels, center, direction, radius, limit, step, margin):
     distance = np.linalg.norm(np.maximum(np.maximum(lo,-hi),0),axis=1)
     obstacles = ((state==2)|(state==3)) & (t<=limit)
     obstacle_distance = first(obstacles,distance)
+    def contact_evidence(mask):
+        # Distance, flank, surface type and provenance refer to the same contact.
+        travel = first(mask,t)
+        cells = mask & np.isclose(t,travel,rtol=0,atol=1e-7)
+        sides = (lo[cells]+.5*grid.cell) @ lateral
+        half = .5*grid.cell*np.abs(lateral).sum()
+        if np.all(sides < -half):
+            region = "left"
+        elif np.all(sides > half):
+            region = "right"
+        elif np.all(np.abs(sides) > half):
+            region = "both_sides"
+        else:
+            region = "center"
+        return dict(sweep_region=region, sweep_contact_m=round(travel,3),
+                    first_contact_kind=("height_edge" if np.any(state[cells]==5) else
+                                        "dynamic" if np.any(state[cells]==3) else "occupancy"),
+                    obstacle_source="current_view" if current[cells].any() else "history")
     source = {}
-    if np.isfinite(obstacle_distance):
-        nearest = obstacles & np.isclose(distance,obstacle_distance,rtol=0,atol=1e-7)
-        iz,ix = z.ravel()[unconfirmed][nearest],x.ravel()[unconfirmed][nearest]
-        recent = getattr(grid,'current_hits',None)
-        source['obstacle_source'] = 'current_view' if recent is not None and recent[iz,ix].any() else 'history'
+    if hit<=max(limit,step+margin):
+        recent = getattr(grid,"current_hits",None)
+        current = np.zeros_like(state,bool)
+        if recent is not None:
+            iz,ix = z.ravel()[unconfirmed],x.ravel()[unconfirmed]
+            inside = (ix>=0)&(ix<grid.n)&(iz>=0)&(iz<grid.n)
+            current[inside] = recent[iz[inside],ix[inside]]
+        source = contact_evidence(state>=2)
+        source.pop("sweep_contact_m")
+        # A stale cell can precede a live obstacle in the very same atomic sweep.
+        verified = (state>=2)&(current|(state==3)|(state==5))&(t<=step)
+        if source["obstacle_source"]=="history" and source["first_contact_kind"]=="occupancy" and verified.any():
+            source["step_hazard"] = contact_evidence(verified)
     dyn = first((state==3)&(t<=limit),distance)
     margin_hit = first(state>=2,_contact(lo,hi,direction,radius+margin))
     return dict(state=status(limit),step_state=status(step),free_m=round(free,3),

@@ -348,13 +348,13 @@ function renderDetail(detail) {
   }
   media.forEach((ref, i) => gallery.append(mediaCard(ref,i)));
   // Historical runs may have returned only RGB.
-  if (ev.kind === 'codex' && ev.linked_tool === 'observe' &&
-      ev.event_type === 'item.completed' && ev.observation_id) {
+  const returnedView = ev.linked_tool === 'observe' ? ev.observation_id : ev.returned_observation_id;
+  if (ev.kind === 'codex' && ev.event_type === 'item.completed' && returnedView) {
     gallery.append(mediaCard({kind:'observation',
-      observation_id:ev.observation_id, sensor:'rgb'}, 0));
+      observation_id:returnedView, sensor:'rgb'}, 0));
     if (ev.depth_sent === true)
       gallery.append(mediaCard({kind:'observation',
-        observation_id:ev.observation_id, sensor:'depth'}, 1));
+        observation_id:returnedView, sensor:'depth'}, 1));
   }
   if (ev.kind === 'action' && detail.decision?.observation_id) {
     for (const [i, sensor] of ['rgb', 'depth'].entries())
@@ -364,12 +364,13 @@ function renderDetail(detail) {
     (row.replay ? media.length + ' 张当前图片，历史图片见输入' :
     '历史日志未记录完整发送图片') :
     ev.kind === 'codex' ?
-      (ev.linked_tool === 'observe' && ev.observation_id ?
+      (ev.returned_observation_id ? '本次 step() 向 Codex 返回的 RGB 和 Depth' :
+       ev.linked_tool === 'observe' && ev.observation_id ?
         (ev.depth_sent === true ?
          '本次 observe() 实际向 Codex 返回 RGB + Depth 两张图片' :
          '本次 observe() 只向 Codex 返回 RGB；右侧 Depth 为离线分析画面') :
        ev.linked_tool === 'step' && ev.observation_id ?
-        '对应本次 step() 执行前/后的真实画面；step() 只返回执行回执，不向 Codex 发送图像' :
+        (ev.event_type === 'item.started' ? '本次 step() 开始时的画面' : '本次 step() 的动作记录，未记录返回图像') :
         '该 Codex 事件没有经过验证的图像关联，不展示猜测的画面') :
     detail.decision?.observation_id ? '模型作出本批动作决策时参考的 RGB 和深度图' : '';
   const output = $('executionSummary');
@@ -684,10 +685,13 @@ function renderCodexUsage(usage) {
 
 async function loadEpisode(id) {
   state.episode = id; state.selected = -1; state.detail = null;
-  state.requestSeq++;
+  state.data = null; state.filtered = [];
+  const seq = ++state.requestSeq;
   $('eventList').replaceChildren(node('p','muted pad','正在读取回放索引…'));
   try {
-    state.data = await json(pathFor(id,'timeline'));
+    const data = await json(pathFor(id,'timeline'));
+    if (seq !== state.requestSeq) return;
+    state.data = data;
     const meta = state.data.metadata || {}, sum = state.data.summary || {};
     renderScoring(state.data.scoring);
     renderCodexUsage(state.data.codex_usage);
@@ -704,14 +708,38 @@ async function loadEpisode(id) {
     $('modeSelect').value = state.data.counts.actions ? 'action' :
       state.data.counts.codex ? 'codex' : state.data.counts.api ? 'api' : 'all';
     filterItems();
-  } catch(e) { message('无法读取 Episode：'+e.message, true); }
+  } catch(e) { if (seq === state.requestSeq) message('无法读取 Episode：'+e.message, true); }
+}
+
+function filterEpisodes(episodes, outcomes) {
+  const ids = episodes.filter(id =>
+    (!$('notArrived').checked || outcomes[id]?.arrived === false) &&
+    (!$('hadCollision').checked || outcomes[id]?.had_collision === true));
+  const select = $('episodeSelect');
+  select.replaceChildren(...ids.map(id => new Option(id, id)));
+  select.disabled = !ids.length;
+  $('episodeEmpty').hidden = Boolean(ids.length);
+  $('app').classList.toggle('no-episodes', !ids.length);
+  $('episodeCount').textContent = ids.length + ' / ' + episodes.length + ' 个场景';
+  if (ids.includes(state.episode)) {
+    select.value = state.episode;
+  } else if (ids.length) {
+    return loadEpisode(ids[0]);
+  } else {
+    state.requestSeq++;
+    state.episode = state.data = state.detail = null;
+    state.selected = -1;
+    state.filtered = [];
+  }
 }
 async function init() {
   try {
     const found = await json('/api/episodes');
     const select = $('episodeSelect');
-    found.episodes.forEach(id => select.append(node('option','', id)));
     if (!found.episodes.length) throw new Error('没有找到 episode');
+    const updateEpisodes = () => filterEpisodes(found.episodes, found.outcomes || {});
+    $('notArrived').addEventListener('change', updateEpisodes);
+    $('hadCollision').addEventListener('change', updateEpisodes);
     select.addEventListener('change', () => loadEpisode(select.value));
     $('modeSelect').addEventListener('change', filterItems);
     $('calcButton').addEventListener('click', calculateScorePreview);
@@ -741,7 +769,7 @@ async function init() {
       if (e.key === 'ArrowLeft') { e.preventDefault(); move(-1); }
       if (e.key === 'ArrowRight') { e.preventDefault(); move(1); }
     });
-    await loadEpisode(found.episodes[0]);
+    await updateEpisodes();
   } catch(e) { message('回放器初始化失败：'+e.message, true); }
 }
 init();

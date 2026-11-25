@@ -18,8 +18,15 @@ PHASE2_EPISODES = 3408
 
 def select_ids(ids, episode_start=None, episode_limit=None, random_episodes=False, seed=0,
                *, episode_ids=None):
-    """Select unique *original* dataset IDs, not zero-based dataset offsets."""
-    available = sorted(int(n) for n in ids)
+    selected = select_episodes({"": ids}, episode_start, episode_limit, random_episodes, seed,
+                               episode_ids=episode_ids)
+    return [ident for _, ident in selected]
+
+
+def select_episodes(candidates, episode_start=None, episode_limit=None, random_episodes=False,
+                    seed=0, *, episode_ids=None):
+    """Sample original (split, ID) pairs; ID bounds apply within each split."""
+    available = sorted((split, int(n)) for split, ids in candidates.items() for n in ids)
     if len(available) != len(set(available)):
         raise ValueError("Dataset contains duplicate episode IDs")
     if episode_ids is not None:
@@ -29,17 +36,21 @@ def select_ids(ids, episode_start=None, episode_limit=None, random_episodes=Fals
             raise ValueError("--episode-ids requires positive original dataset IDs")
         if len(set(episode_ids)) != len(episode_ids):
             raise ValueError("--episode-ids contains duplicate IDs")
-        missing = sorted(set(episode_ids).difference(available))
+        if len(candidates) != 1:
+            raise ValueError("Explicit episode IDs require one split")
+        split = next(iter(candidates))
+        requested = [(split, ident) for ident in episode_ids]
+        missing = sorted(n for _, n in set(requested).difference(available))
         if missing:
             raise ValueError("Episode IDs absent from the selected split: " + ", ".join(map(str, missing)))
-        return list(episode_ids)
+        return requested
     episode_start = 1 if episode_start is None else episode_start
     episode_limit = 1 if episode_limit is None else episode_limit
     if type(episode_start) is not int or episode_start < 1:
         raise ValueError("episode-start must be a positive original ID")
     if type(episode_limit) is not int or episode_limit < 1:
         raise ValueError("episode-limit must be a positive integer")
-    available = [n for n in available if n >= episode_start]
+    available = [episode for episode in available if episode[1] >= episode_start]
     if episode_limit > len(available):
         raise ValueError("Requested episodes exceed available IDs from episode-start")
     if random_episodes:
@@ -69,6 +80,12 @@ def _load(path):
         return {}
 
 
+def planned_splits(plan):
+    if "selected_ids_by_split" in plan:
+        return plan["selected_ids_by_split"]
+    return {plan["split"]: plan["selected_episode_ids"]}
+
+
 def aggregate(root):
     """Aggregate all requested workers without fabricating missing consumption.
 
@@ -80,25 +97,24 @@ def aggregate(root):
     worker_data = _load(root / "batch_worker_results.json")
     if plan.get("architecture") != "codex_batch_v1":
         raise ValueError("Missing or invalid batch plan")
-    ids = plan.get("selected_episode_ids")
-    if not isinstance(ids, list) or not ids or len(ids) != len(set(ids)):
+    expected = {split: [str(int(i)) for i in ids] for split, ids in planned_splits(plan).items()}
+    if not expected or any(not ids or len(ids) != len(set(ids)) for ids in expected.values()):
         raise ValueError("Missing or duplicate selected episode IDs")
-    split = plan["split"]
     worker_results = worker_data.get("episodes") or {}
-    rows = []
+    rows = {split: [] for split in expected}
     episodes = []
     total = dict(input_tokens=0, cached_input_tokens=0, output_tokens=0,
                  reasoning_output_tokens=0, total_tokens=0)
     token_missing = False
     token_partial = False
-    for ident in ids:
-        episode_id = str(int(ident))
+    tasks = [(split, ident) for split, ids in expected.items() for ident in ids]
+    for split, episode_id in tasks:
         path = root / "traces" / (split + "-" + episode_id)
         status = _load(path / "codex" / "run_status.json")
         usage = _load(path / "codex" / "codex_usage.json").get("tokens") or {}
         summary = _load(path / "summary.json")
         result = _load(path / "result.json")
-        worker = worker_results.get(episode_id, {})
+        worker = worker_results.get(episode_id if len(expected) == 1 else split + "-" + episode_id, {})
         row = result.get("row")
         valid = False
         if isinstance(row, dict) and row.get("episode_id") == episode_id:
@@ -108,7 +124,7 @@ def aggregate(root):
             except (ValueError, AssertionError, TypeError):
                 pass
         if valid:
-            rows.append(row)
+            rows[split].append(row)
         numbers = {key: usage.get(key) for key in total}
         complete_token = (usage.get("status") == "complete" and
                           all(type(value) is int and value >= 0 for value in numbers.values()))
@@ -119,15 +135,15 @@ def aggregate(root):
                 total[key] += value
             else:
                 token_missing = True
-        episodes.append(dict(episode_id=episode_id,
+        episodes.append(dict(split=split, episode_id=episode_id,
                              worker_exit_code=worker.get("returncode"),
                              codex_exit_code=status.get("codex_exit_code"),
                              completed=valid, habitat_summary=summary or None,
                              token_status=usage.get("status", "unavailable"),
                              total_tokens=usage.get("total_tokens"),
                              worker_log=worker.get("log_file")))
-    expected = [str(int(i)) for i in ids]
-    all_valid = len(rows) == len(expected)
+    completed = sum(len(split_rows) for split_rows in rows.values())
+    all_valid = completed == len(tasks)
     any_worker_failed = any(e["worker_exit_code"] != 0 for e in episodes)
     tokens = {
         "status": ("unavailable" if token_missing and not any(
@@ -142,30 +158,38 @@ def aggregate(root):
     }
     summary = dict(
         schema_version=1, architecture="codex_batch_v1", phase=plan["phase"],
-        split=split, selected_episode_ids=expected, episode_count=len(expected),
-        completed_episodes=len(rows), failed_episodes=len(expected) - len(rows),
+        selected_ids_by_split=expected, episode_count=len(tasks),
+        completed_episodes=completed, failed_episodes=len(tasks) - completed,
         worker_errors=any_worker_failed, success=all_valid and not any_worker_failed,
         official_submission=False, episodes=episodes, tokens=tokens,
         archive_requested=plan.get("auto_archive", True))
+    if len(expected) == 1:
+        split, ids = next(iter(expected.items()))
+        summary.update(split=split, selected_episode_ids=ids)
     atomic_json(root / "batch_status.json", summary)
     atomic_json(root / "run_status.json", {
         "agent_path": "codex_batch_v1", "success": summary["success"],
-        "completed_episodes": len(rows), "selected_episodes": len(expected),
+        "completed_episodes": completed, "selected_episodes": len(tasks),
         "official_submission": False})
     atomic_json(root / "codex_usage.json", {
-        "schema_version": 1, "scope": "batch", "selected_episodes": len(expected),
+        "schema_version": 1, "scope": "batch", "selected_episodes": len(tasks),
         "tokens": tokens, "quota": _load(root / "batch_quota.json")})
     # Diagnostic rows are valid but PARTIAL runs are not official submissions.
-    if rows:
-        atomic_json(root / (split + ".diagnostic.json"), {
-            "format_version": 1, "split": split, "episodes": rows,
-            "selected_ids": expected, "partial": not all_valid,
-            "not_an_official_submission": True})
-    failed_ids = [e["episode_id"] for e in episodes if not e["completed"]]
-    measured = publish_run_metrics(root, {split: expected}, {split: failed_ids})
+    for split, split_rows in rows.items():
+        if split_rows:
+            atomic_json(root / (split + ".diagnostic.json"), {
+                "format_version": 1, "split": split, "episodes": split_rows,
+                "selected_ids": expected[split], "partial": len(split_rows) != len(expected[split]),
+                "not_an_official_submission": True})
+    failed = {split: [] for split in expected}
+    for episode in episodes:
+        if not episode["completed"]:
+            failed[episode["split"]].append(episode["episode_id"])
+    measured = publish_run_metrics(root, expected, failed)
+    entries = measured["splits"].values()
     summary["simulator_metrics"] = dict(
-        fully_scored=measured["splits"][split]["fully_scored_episodes"],
-        captured_complete=measured["splits"][split]["captured_complete"],
+        fully_scored=sum(entry["fully_scored_episodes"] for entry in entries),
+        captured_complete=sum(entry["captured_complete"] for entry in entries),
         source="actual_live_habitat_measurements",
         official=False)
     atomic_json(root / "batch_status.json", summary)

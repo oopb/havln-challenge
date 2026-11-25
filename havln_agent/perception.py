@@ -140,7 +140,7 @@ class Geometry:
         return dict(x_right=x, z_forward=float(np.median(body_depth[np.isfinite(depth)])), frame='current_robot_camera',
                     source='rgb_box_depth_median', valid_fraction=float(valid.size / depth.size))
 
-    def person_pass_risk(self, box):
+    def person_pass_risk(self, box, *, changed=None):
         """Check the RGB-selected region against the next sweep with room for motion."""
         cam = self.camera
         left, top, right, bottom = box
@@ -150,11 +150,17 @@ class Geometry:
         min_points = max(6, int(cam.width * cam.height * 0.0003))
         midpoint = (left + right) / 2
         side = "left" if midpoint < 0.4 else "right" if midpoint > 0.6 else "center"
-        if min(valid.shape) < 2 or np.count_nonzero(valid) < max(min_points, valid.size / 2):
+        if changed is not None:
+            rows, cols = np.nonzero(changed & ~self.valid)
+            if rows.size and self._unknown_sweep(rows,cols,0.,cam.forward_step)[0].any():
+                return dict(reason="missing_depth")
+        elif min(valid.shape) < 2 or np.count_nonzero(valid) < max(min_points, valid.size / 2):
             return dict(region=side, reason="missing_depth")
         x, z = self.x[roi], self.z[roi]
         gap = np.hypot(x, np.maximum(0., z - cam.forward_step)) - cam.robot_radius
         close = self.obstacles[roi] & (z > 0) & (gap <= min(cam.forward_step, 2 * cam.robot_radius))
+        if changed is not None:
+            close &= changed[roi]
         rows, cols = np.nonzero(close)
         if rows.size < min_points or np.unique(rows).size < 2 or np.unique(cols).size < 2:
             return None
@@ -166,6 +172,16 @@ class Geometry:
         side = "center" if abs(lateral) < 0.25 * cam.robot_radius else "left" if lateral < 0 else "right"
         return dict(region=side, reason="body_overlap" if intrudes else "passing_margin",
                     swept_clearance_m=round(float(np.min(gap[close])), 3))
+
+    def changed_pass_risk(self, before, after):
+        # Both captures are at the same stance. Changes outside the old box
+        # can be a moving person; unchanged walls need no new identification.
+        changed = np.any(before.rgb != after.rgb,axis=2)
+        if changed.shape != self.valid.shape:
+            changed = np.asarray(Image.fromarray(changed.astype("uint8")*255).resize(
+                (self.camera.width,self.camera.height),RESAMPLING.BOX))>0
+        changed |= ~np.isclose(before.depth,after.depth,rtol=0.,atol=0.,equal_nan=True)
+        return changed.any() and self.person_pass_risk([0.,0.,1.,1.],changed=changed)
 
     def diagnose(self, angle, limit, obstacles=None):
         cam = self.camera

@@ -1,12 +1,14 @@
 """Local queries use the last observation. No simulator, action, or instruction inputs."""
+from copy import copy
 import resource
 import time
 
 import numpy as np
 
+from ..perception import Geometry, Observation
 from . import display
 from .grid import RollingGrid, body_pose
-from .odometry import Odometry, RGBDFrame, transform
+from .odometry import Odometry, RGBDFrame, transform, rotation_deg
 
 
 class SpatialMemory:
@@ -32,6 +34,7 @@ class SpatialMemory:
         self.index = -1
         self.stamp = -np.inf
         self.pose = self.frame = self.raster = None
+        self._last_raw_rgb = self._last_raw_depth = None
         self.quality = "LOST"
         self.trail = []
         self.record = {}
@@ -39,6 +42,9 @@ class SpatialMemory:
         self.elevations = []
         self.places = []
         self.last_revisit = None
+        self.relative = None
+        self.segment_start = 0
+        self.local_hazard = None
 
     def visit(self,center,forward):
         # Retain small RGB-D samples at distinct poses. These are independent
@@ -86,21 +92,51 @@ class SpatialMemory:
         if not np.isfinite(now) or now < self.stamp:
             raise ValueError("nonchronological observation")
         start = time.perf_counter()
-        prev_index, prev_quality = self.index,self.quality
+        prev_quality = self.quality
         self.index,self.stamp = observation_id,now
+        last_frame = self.frame
         self.pose = self.frame = None
         self.quality = "LOST"
+        self.relative = self.local_hazard = None
         identical = False
         fusion_ms = 0.
         vo_end = None
         info, moved, stationary, revisit, turn_only = {},None,None,None,None
         try:
-            self.frame = RGBDFrame(rgb,depth,self.cam,self.near,self.far,self.index)
+            # New observation IDs still pass VO checks and update timestamps.
+            # Only share immutable geometry/descriptors for byte-identical inputs.
+            if (last_frame is not None and np.array_equal(rgb, self._last_raw_rgb)
+                    and np.array_equal(depth, self._last_raw_depth)):
+                self.frame = copy(last_frame)
+                self.frame.index = self.index
+            else:
+                self.frame = RGBDFrame(rgb,depth,self.cam,self.near,self.far,self.index)
+                self._last_raw_rgb = self.frame.rgb if rgb.shape == self.frame.rgb.shape else rgb.copy()
+                self._last_raw_depth = depth.copy()
             if self.vo:
                 self.pose,self.quality,info,previous = self.vo.locate(self.frame)
+                self.relative = self.vo.adjacent
+                if (self.pose is None and last_frame is not None and last_frame.index+1==self.index
+                        and (self.vo.last is None or self.vo.last[0].index!=last_frame.index)):
+                    self.relative, _ = self.vo.match(last_frame,self.frame,flow=True)
+                if self.pose is None and self.index>0:
+                    recovery = self.vo.recover_origin(self.frame,self.relative)
+                    if recovery is not None:
+                        self.pose,info = recovery
+                        self.quality = "RELIABLE"
+                if self.pose is None and self.relative is not None:
+                    info["local_reference"] = last_frame.index
+                    info["local_camera_displacement_m"] = round(float(np.linalg.norm(self.relative[:3,3])),4)
             else:
                 info = dict(reason="open3d_unavailable")
             vo_end = time.perf_counter()
+            if self.pose is None:
+                pitch = self.frame.floor_pitch
+                if pitch is not None and abs(self.frame.floor_distance-self.cam.camera_height)<.04:
+                    geometry = Geometry(Observation(rgb,depth,"",now,pitch),self.cam,margin=0.)
+                    risk = geometry.forward_body_risk(next_step_only=True)
+                    if risk:
+                        self.local_hazard = min(r["nearest_forward_m"] for r in risk["affected_regions"])
             if self.pose is not None:
                 center,forward = body_pose(self.pose,self.cam)
                 heading = float(np.degrees(np.arctan2(*forward)))
@@ -109,6 +145,8 @@ class SpatialMemory:
                              and np.array_equal(previous[0].depth,self.frame.depth)
                              and np.array_equal(previous[0].ray_depth,self.frame.ray_depth)
                              and np.allclose(previous[1],self.pose,atol=1e-5))
+                key = info.get("matched_key")
+                direct = previous is not None and self.relative is not None and previous[0].index==self.index-1
                 if identical:
                     # A fresh render may be byte identical. Refresh visibility
                     # of present obstacles without another log-odds vote.
@@ -117,22 +155,19 @@ class SpatialMemory:
                 else:
                     fusion_start = time.perf_counter()
                     try:
-                        self.grid.integrate(self.frame,self.pose,previous,self.cam,now)
+                        self.grid.integrate(self.frame,self.pose,previous,self.cam,now,
+                                            traversed=direct and key is None)
                     finally:
                         fusion_ms = (time.perf_counter()-fusion_start)*1000
-                if previous and prev_quality=="RELIABLE" and previous[0].index==self.index-1:
-                    a,_ = body_pose(previous[1],self.cam)
-                    # Interpolate between consecutive registered centres only.
-                    length = np.linalg.norm(center-a)
-                    steps = int(np.ceil(2*length/self.grid.cell))+1
-                    x,z = self.grid.indices(np.linspace(a,center,steps)).T
-                    ok = (x>=0)&(z>=0)&(x<self.grid.n)&(z<self.grid.n)
-                    self.grid.visited[z[ok],x[ok]] = True
-                if self.trail and prev_quality=="RELIABLE" and prev_index==self.index-1:
-                    moved = float(np.linalg.norm(center-self.trail[-1][1]))
-                    self.travel += moved
+                if direct:
+                    old_center,_ = body_pose(previous[1],self.cam)
+                    local_end,_ = body_pose(previous[1] @ np.linalg.inv(self.relative),self.cam)
+                    moved = float(np.linalg.norm(local_end-old_center))
                     stationary = moved<.025
-                key = info.get("matched_key")
+                    self.travel += moved
+                if key is not None or moved is None:
+                    self.elevations.clear()
+                    self.segment_start = self.index
                 revisit = bool(key is not None and any(np.linalg.norm(pos-center)>.8
                                for idx,pos,_ in self.trail if idx>=key))
                 place = self.visit(center,forward)
@@ -144,7 +179,7 @@ class SpatialMemory:
                 self.trail.append((self.index,center,heading))
                 self.elevations.append((self.index,self.travel,float(-self.pose[1,3])))
                 recent = self.trail[-12:]
-                if len(recent)>=4 and recent[-1][0]-recent[0][0]==len(recent)-1:
+                if len(recent)>=4 and recent[0][0]>=self.segment_start and recent[-1][0]-recent[0][0]==len(recent)-1:
                     angles = np.unwrap(np.radians([p[2] for p in recent]))
                     turn_only = bool(np.sum(abs(np.diff(angles)))>np.pi/2 and
                                      max(np.linalg.norm(p[1]-center) for p in recent)<.15)
@@ -165,6 +200,7 @@ class SpatialMemory:
         if self.vo and self.vo.last:
             frames[id(self.vo.last[0])] = self.vo.last[0]
         arrays = [a for obj in [self.grid]+list(frames.values()) for a in vars(obj).values() if isinstance(a,np.ndarray)]
+        arrays.extend(a for a in (self._last_raw_rgb,self._last_raw_depth) if a is not None)
         self.record = dict(observation_id="obs_%06d"%self.index,quality=self.quality,backend=self.backend,
             rgbd_vo_ms=round((vo_end-start)*1000,2) if vo_end is not None else None,
             fusion_ms=round(fusion_ms,2),registration=info,raster_version=2,map_consistency=consistency,
@@ -175,10 +211,11 @@ class SpatialMemory:
             update_evidence=display.encode(self.grid.evidence) if integrated else None,
             skip_reason=("identical_rgbd" if identical else None) if body else info.get("reason"),body=body,
             quality_changed=self.quality!=prev_quality, moved_m=None if moved is None else round(moved,4),
+            local_camera_displacement_m=info.get("local_camera_displacement_m"),
             stationary=stationary,revisit=revisit,turn_only=turn_only, grid_cells=self.grid.n,
             origin_cell=self.grid.origin.tolist(), cell_m=self.grid.cell,
             captured_at_s=now, checkpoint=checkpoint,raster=display.encode(visible,None if checkpoint else self.raster),
-            state_arrays_bytes=sum(a.nbytes for a in arrays)+visible.nbytes+
+            state_arrays_bytes=sum(a.nbytes for a in {id(a):a for a in arrays}.values())+visible.nbytes+
                 sum(v.nbytes for p in self.places for v in p.values() if isinstance(v,np.ndarray)),
             process_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             measured_path_m=round(self.travel,3),visited_cells_window=int(self.grid.visited.sum()))
@@ -190,6 +227,23 @@ class SpatialMemory:
             self.record["camera_pitch_deg"] = round(float(np.degrees(np.arcsin(np.clip(-self.pose[1,2],-1,1)))),2)
         self.record["update_ms"] = round((time.perf_counter()-start)*1000,2)
         return self.record
+
+    def adjacent_level_motion(self, before):
+        """Measured (right, forward) metres in the first level camera's body frame."""
+        after = self.frame
+        if self.vo is None or after is None or before.index + 1 != after.index:
+            return None
+        transform_to_after = self.relative
+        if transform_to_after is None:
+            # A failed adjacent match has already been attempted during update.
+            if self.record.get("observation_id") == "obs_%06d" % after.index and self.pose is None:
+                return None
+            transform_to_after, _ = self.vo.match(before, after, flow=True)
+        if transform_to_after is None or rotation_deg(transform_to_after) > self.cam.turn_angle / 2:
+            return None
+        # The relative fit is local to this action and never changes the map pose.
+        center, _ = body_pose(np.linalg.inv(transform_to_after), self.cam)
+        return center
 
     def local(self, angle_deg=0., distance_m=2.):
         if (type(angle_deg) not in (float,int) or not -180<=angle_deg<=180 or
@@ -206,11 +260,16 @@ class SpatialMemory:
                 valid = (z>0)&(along>0)&(along<=distance_m)&(abs(across)<self.cam.robot_radius)&(abs(y)<.2)
                 if valid.sum()>=3:
                     result["optical_return_m"] = round(float(along[valid].min()),3)
+            if angle_deg==0 and self.local_hazard is not None:
+                result.update(step_state="BLOCKED",obstacle_source="current_view",
+                              local_obstacle_forward_m=self.local_hazard)
+                if self.local_hazard<=distance_m:
+                    result["state"] = "BLOCKED"
             return dict(result,pose=self.quality)
         center, heading = body_pose(self.pose,self.cam)
         direction = heading*np.cos(theta)+np.array([heading[1],-heading[0]])*np.sin(theta)
-        labels = self.grid.labels(self.stamp)
-        labels[self.grid.drop_edges(self.cam.max_step_height) & (labels<2)] = 5
+        labels = self.raster & 3
+        labels[((self.raster & 16) != 0) & (labels < 2)] = 5
         result = self.grid.corridor(labels,center,direction,self.cam.robot_radius,distance_m,
                                     self.cam.forward_step,self.margin)
         result["map_consistency"] = self.record.get("map_consistency",{}).get("state","UNKNOWN")
@@ -245,6 +304,8 @@ class SpatialMemory:
     def history(self):
         out = {k:self.record.get(k) for k in ("quality","body","moved_m","stationary","measured_path_m",
                                                 "visited_cells_window","revisit","turn_only")}
+        if self.record.get("local_camera_displacement_m") is not None:
+            out["local_camera_displacement_m"] = self.record["local_camera_displacement_m"]
         if self.pose is not None and self.vo.keys:
             center,_ = body_pose(self.pose,self.cam)
             distances = [(np.linalg.norm(body_pose(p,self.cam)[0]-center),f.index) for f,p in self.vo.keys]
@@ -259,15 +320,23 @@ class SpatialMemory:
             if type(detail) is not bool:
                 raise ValueError("candidates must be boolean")
             out = self.local(**kwargs)
+            def label_history(view):
+                if (not view.get("step_hazard") and view.get("first_contact_kind")=="occupancy"
+                        and view.get("obstacle_source")=="history"):
+                    for field in ("state","step_state"):
+                        if view[field]=="BLOCKED":
+                            view[field]="HISTORICAL_RISK"
+                return view
+            label_history(out)
             if detail:
-                out["sides"] = {str(a):self.local(a,kwargs.get("distance_m",2.))["state"] for a in (-45,45)}
+                out["sides"] = {str(a):label_history(self.local(a,kwargs.get("distance_m",2.)))["state"] for a in (-45,45)}
             return out
         if kwargs:
             raise ValueError("unexpected map query arguments")
         if name=="query_navigation_history":
             return self.history()
         if name=="get_bev_image":
-            return display.render(self.raster,self.record)
+            return display.render(self.raster,self.record,diagnostics=False)
         raise ValueError("unknown map query")
 
     def summary(self):
@@ -284,4 +353,4 @@ def observation_summary(record, recent_revisit):
         parts.append("turning with little translation")
     if record["front"].get("dynamic_m") is not None:
         parts.append("possible moving obstacle ahead")
-    return ("Spatial: pose=RELIABLE; "+"; ".join(parts)) if parts else None
+    return ("Spatial: "+"; ".join(parts)) if parts else None

@@ -19,7 +19,8 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from havln_agent.codex_batch import select_ids
+from havln_agent.codex_batch import select_episodes
+from havln_agent.submission_contract import SPLITS
 from havln_agent.codex_usage import (compare_rate_limits, format_quota_summary,
                                      read_rate_limits)
 from scripts.run_codex_episode import archive_codex_run, MCP_IMPORT_PROBE
@@ -61,12 +62,16 @@ def validate_options(parser, args):
         parser.error("--output-dir must be a new absolute container path")
     if args.archive_dir and not Path(args.archive_dir).is_absolute():
         parser.error("--archive-dir must be an absolute container path")
-    split = args.split or ("test" if args.phase == "phase2" else "val_seen")
-    if args.phase == "phase2" and split != "test":
-        parser.error("Phase 2 supports only test")
-    if args.phase == "phase1" and split not in ("val_seen", "val_unseen"):
+    if args.phase == "phase2":
+        if args.split not in (None, "test"):
+            parser.error("Phase 2 supports only test")
+        return ("test",)
+    if args.split == "test":
         parser.error("Phase 1 supports val_seen or val_unseen")
-    return split
+    if args.split:
+        return (args.split,)
+    # Bare explicit IDs historically identify val_seen episodes.
+    return ("val_seen",) if args.episode_ids is not None else SPLITS
 
 
 def preflight(args):
@@ -133,7 +138,7 @@ def workers_per_gpu(args):
     return args.batch
 
 
-def run_batch(args, split, ids, tempdir):
+def run_batch(args, episodes, tempdir):
     """Use threads only to supervise fully isolated child processes."""
     limit = workers_per_gpu(args)
     locks = {gpu: threading.BoundedSemaphore(limit) for gpu in args.gpu_ids}
@@ -142,7 +147,8 @@ def run_batch(args, split, ids, tempdir):
     aborted = threading.Event()
     completed = {}
 
-    def execute(index, episode_id):
+    def execute(index, episode):
+        split, episode_id = episode
         gpu = args.gpu_ids[index % len(args.gpu_ids)]
         log_name = "worker-" + split + "-" + str(episode_id) + ".log"
         local_log = Path(tempdir) / log_name
@@ -160,13 +166,13 @@ def run_batch(args, split, ids, tempdir):
                             build_child_command(args, split, episode_id, gpu),
                             stdout=log, stderr=subprocess.STDOUT) as process:
                         with guard:
-                            processes[episode_id] = process
+                            processes[episode] = process
                         returncode = process.wait()
                 except OSError as error:
                     log.write("Unable to launch child: " + str(error) + "\n")
                 finally:
                     with guard:
-                        processes.pop(episode_id, None)
+                        processes.pop(episode, None)
                     log.write("Worker exit: " + str(returncode) + "\n")
             try:
                 subprocess.run([args.docker_bin, "cp", str(local_log),
@@ -180,13 +186,15 @@ def run_batch(args, split, ids, tempdir):
                         gpu_id=gpu, seconds=round(time.monotonic() - started, 3))
 
     workers = limit * len(args.gpu_ids)
-    print("Codex batch:", len(ids), "episodes |", workers,
+    print("Codex batch:", len(episodes), "episodes |", workers,
           "maximum simultaneous Codex sessions | GPU IDs:", args.gpu_ids,
           flush=True)
     executor = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = {executor.submit(execute, i, ident): ident
-                   for i, ident in enumerate(ids)}
+        single_split = len({split for split, _ in episodes}) == 1
+        futures = {executor.submit(execute, i, (split, ident)):
+                   str(ident) if single_split else f"{split}-{ident}"
+                   for i, (split, ident) in enumerate(episodes)}
         try:
             for future in as_completed(futures):
                 ident = futures[future]
@@ -196,7 +204,7 @@ def run_batch(args, split, ids, tempdir):
                     outcome = dict(returncode=127, error=str(error)[:300])
                 completed[str(ident)] = outcome
                 print("Episode", ident, ":", "OK" if outcome["returncode"] == 0
-                      else "FAILED", "|", len(completed), "/", len(ids),
+                      else "FAILED", "|", len(completed), "/", len(episodes),
                       "| GPU", outcome.get("gpu_id"), flush=True)
         except KeyboardInterrupt:
             aborted.set()
@@ -231,14 +239,15 @@ def run_batch(args, split, ids, tempdir):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("phase1", "phase2"), default="phase2")
-    parser.add_argument("--split", choices=("test", "val_seen", "val_unseen"))
+    parser.add_argument("--split", choices=("test", "val_seen", "val_unseen"),
+                        help="Phase 1 samples both validation splits by default; bare --episode-ids use val_seen")
     parser.add_argument("--episode-start", type=int,
                         help="Inclusive ORIGINAL dataset episode ID for range selection (default: 1)")
     parser.add_argument("--episode-limit", type=int,
                         help="Number of episodes for sequential or random selection (default: 1)")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--random-episodes", action="store_true",
-                           help="Sample unique original IDs from [episode-start, split end]")
+                           help="Sample without replacement across eligible (split, ID) pairs")
     selection.add_argument("--episode-ids", type=int, nargs="+", action="extend", metavar="ID",
                            help="Evaluate exactly these original IDs from the selected split, in list order")
     parser.add_argument("--seed", type=int, default=0,
@@ -272,21 +281,26 @@ def main(argv=None):
     parser.add_argument("--preflight", action="store_true",
                         help="Check prerequisites and episode selection only; no paid model calls")
     args = parser.parse_args(argv)
-    split = validate_options(parser, args)
+    splits = validate_options(parser, args)
     try:
         preflight(args)
-        candidates = discover_ids(args, split)
-        selected = select_ids(candidates, args.episode_start,
-                              args.episode_limit, args.random_episodes, args.seed,
-                              episode_ids=args.episode_ids)
+        candidates = {split: discover_ids(args, split) for split in splits}
+        selected = select_episodes(candidates, args.episode_start, args.episode_limit,
+                                   args.random_episodes, args.seed, episode_ids=args.episode_ids)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired) as error:
         parser.error("Batch preflight failed: " + str(error))
     mode = "random" if args.random_episodes else "sequential"
     if args.episode_ids is not None:
         mode = "explicit"
+    by_split = {}
+    for split, ident in selected:
+        by_split.setdefault(split, []).append(ident)
+    eligible_counts = {split: sum(int(i) >= (args.episode_start or 1) for i in ids)
+                       for split, ids in candidates.items()}
+    print("Candidate episodes:", eligible_counts, flush=True)
     print("Episode selection:", mode,
-          "| count:", len(selected), "| IDs:", selected, flush=True)
+          "| count:", len(selected), "| IDs by split:", by_split, flush=True)
     if workers_per_gpu(args) < args.batch:
         print("Mapping concurrency:", workers_per_gpu(args), "active sessions per GPU;",
               "remaining episodes queue before their session timer starts.", flush=True)
@@ -301,18 +315,22 @@ def main(argv=None):
         plan = {
             "architecture": "codex_batch_v1",
             "started_utc": datetime.now(timezone.utc).isoformat(),
-            "phase": args.phase, "split": split,
+            "phase": args.phase, "selected_ids_by_split": by_split,
+            "candidate_counts_by_split": eligible_counts,
             "selection_mode": mode,
             "episode_start": None if mode == "explicit" else (args.episode_start or 1),
             "episode_limit": len(selected),
             "random_episodes": args.random_episodes,
-            "selection_seed": args.seed, "selected_episode_ids": selected,
+            "selection_seed": args.seed,
             "batch_per_gpu": workers_per_gpu(args), "requested_batch_per_gpu": args.batch,
             "spatial_mode": args.spatial_mode, "gpu_ids": args.gpu_ids,
             "max_steps": args.max_steps, "model": args.model,
             "reasoning_effort": args.reasoning_effort,
             "auto_archive": not args.no_auto_archive,
         }
+        if len(by_split) == 1:
+            split, ids = next(iter(by_split.items()))
+            plan.update(split=split, selected_episode_ids=ids)
         copy_json(args, args.output_dir + "/batch_plan.json", plan, tempdir)
         copy_json(args, args.output_dir + "/run_status.json",
                   {"agent_path": "codex_batch_v1", "success": False,
@@ -320,7 +338,7 @@ def main(argv=None):
         before = read_rate_limits(args.codex_bin)
         worker_results = {}
         try:
-            worker_results = run_batch(args, split, selected, tempdir)
+            worker_results = run_batch(args, selected, tempdir)
         finally:
             after = read_rate_limits(args.codex_bin)
             quota = {"before": before, "after": after,

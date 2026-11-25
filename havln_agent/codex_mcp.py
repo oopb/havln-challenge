@@ -8,10 +8,14 @@ import json
 import sys
 
 
+EVIDENCE = {"type": "string", "minLength": 1, "maxLength": 160,
+            "description": "One newly visible route cue from the last returned RGB, including its relation to you."}
+
 TOOLS = [
     {
         "name": "observe",
         "description": (
+            "Observe in place, or turn/tilt in order and observe the final view. Each executed turn or tilt uses one action. "
             "Return compact metadata, then the current RGB and matching Depth images. "
             "near_body_risk gives measured left/center/right regions. "
             "Depth flags indicate a blocked sweep, missing evidence, or a close edge worth inspecting from below. "
@@ -19,23 +23,21 @@ TOOLS = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {"evidence": EVIDENCE, "actions": {"type": "array", "items": {"type": "string", "enum": [
+                "TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN"]}}},
             "additionalProperties": False,
         },
     },
     {
         "name": "step",
         "description": (
-            "Execute an ordered sequence of HA-VLN actions in the live Habitat "
-            "episode. Legal actions: STOP, MOVE_FORWARD, TURN_LEFT, TURN_RIGHT, "
-            "LOOK_UP, LOOK_DOWN. STOP must be last. Only executed actions use "
-            "the budget. Send TURN/LOOK separately. Await observe before "
-            "requesting MOVE_FORWARD after a view change. "
+            "Move forward one or more steps, or finish with STOP. Only executed actions use the budget. "
+            "Returns the receipt and latest RGB and Depth, including on a safety interruption. "
             "FORWARD_BLOCKED means Depth shows an obstacle in the "
-            "next step's body path. REOBSERVE_FORWARD asks for a fresh view. "
-            "ROUTE_RECHECK asks for a fresh view of the next landmark after a possible reversal. "
+            "next step's body path. REOBSERVE_FORWARD asks you to inspect the returned view, or use observe if missing. "
+            "ROUTE_RECHECK flags a possible reversal. Check the next landmark. "
             "SHORT_FORWARD_STEP, LOW_FORWARD_PROGRESS or NO_VISUAL_PROGRESS end the batch after "
-            "an attempted forward. Observe and realign or reroute. "
+            "an attempted forward. Observe and realign or reroute. MOTION_UNVERIFIED pauses repeated forwards. "
             "If post-action capture fails, the TOOL_ERROR receipt still lists "
             "actions already executed; never repeat those actions."
         ),
@@ -45,10 +47,10 @@ TOOLS = [
                 "actions": {
                     "type": "array", "minItems": 1,
                     "items": {"type": "string", "enum": [
-                        "STOP", "MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT",
-                        "LOOK_UP", "LOOK_DOWN",
+                        "MOVE_FORWARD", "STOP",
                     ]},
                 },
+                "evidence": EVIDENCE,
                 "person_box": {
                     "type": "array", "minItems": 4, "maxItems": 4,
                     "items": {"type": "number", "minimum": 0, "maximum": 1},
@@ -67,7 +69,7 @@ MAP_TOOLS = [
     {"name": name, "description": description, "inputSchema": {
         "type": "object", "properties": props, "additionalProperties": False}}
     for name, description, props in (
-        (MAP_NAMES[0], "Observed body-width corridor. Relative degrees, right positive.", {
+        (MAP_NAMES[0], "Measured corridor geometry, hazards and gaps in coverage. Angles are right-positive.", {
             "angle_deg": {"type": "number", "minimum": -180, "maximum": 180},
             "distance_m": {"type": "number", "exclusiveMinimum": 0},
             "candidates": {"type": "boolean"}}),
@@ -108,35 +110,32 @@ class MCPServer:
             if name == "observe":
                 # Older clients may still send the previously advertised option.
                 include_depth = arguments.get("include_depth")
-                if (arguments.keys() - {"include_depth"} or
-                        ("include_depth" in arguments and type(include_depth) is not bool)):
-                    raise ValueError("observe accepts only an optional boolean include_depth")
+                if (arguments.keys() - {"actions", "include_depth", "evidence"} or
+                        ("include_depth" in arguments and type(include_depth) is not bool) or
+                        ("actions" in arguments and not isinstance(arguments["actions"], list))):
+                    raise ValueError("observe accepts actions, evidence and optional legacy include_depth")
                 with redirect_stdout(sys.stderr):
-                    info, rgb_data, depth_data = self.episode.observe(include_depth=include_depth)
-                content = [
-                    {"type": "text", "text": json.dumps(info, ensure_ascii=False)},
-                    {"type": "image", "data": rgb_data, "mimeType": "image/png"},
-                ]
-                if depth_data is not None:
-                    content.append({"type": "image", "data": depth_data,
-                                    "mimeType": "image/png"})
-                return {"content": content, "isError": False}
-            if name in MAP_NAMES and getattr(self.episode, "spatial_mode", "off") == "active":
+                    info, rgb_data, depth_data = self.episode.observe(**arguments)
+            elif name in MAP_NAMES and getattr(self.episode, "spatial_mode", "off") == "active":
                 with redirect_stdout(sys.stderr):
                     info, image = self.episode.map_query(name, arguments)
                 content = [{"type": "text", "text": json.dumps(info)}]
                 if image:
                     content.append({"type": "image", "mimeType": "image/png", "data": image})
                 return {"content": content, "isError": info.get("status") == "TOOL_ERROR"}
-            if name == "step":
+            elif name == "step":
+                if arguments.keys() - {"actions", "person_box", "evidence"}:
+                    raise ValueError("step expects actions, optional person_box and optional evidence")
                 with redirect_stdout(sys.stderr):
-                    result = self.episode.step(arguments.get("actions"), person_box=arguments.get("person_box"))
-                return {
-                    "content": [{"type": "text", "text":
-                                 json.dumps(result, ensure_ascii=False)}],
-                    "isError": result["status"] == "TOOL_ERROR",
-                }
-            raise ValueError("Unknown navigation tool: " + str(name))
+                    info, rgb_data, depth_data = self.episode.step(
+                        arguments.get("actions"), person_box=arguments.get("person_box"),
+                        evidence=arguments.get("evidence"), return_view=True)
+            else:
+                raise ValueError("Unknown navigation tool: " + str(name))
+            content = [{"type": "text", "text": json.dumps(info, ensure_ascii=False)}]
+            content.extend({"type": "image", "data": data, "mimeType": "image/png"}
+                           for data in (rgb_data, depth_data) if data is not None)
+            return {"content": content, "isError": info.get("status") == "TOOL_ERROR"}
         raise LookupError("Unsupported MCP method: " + str(method))
 
     def serve(self):

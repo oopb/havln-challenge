@@ -12,7 +12,7 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   for exactly one requested split/episode.
 - Controller: havln_agent/codex_episode.py owns public RGB-D captures,
   legal six-action stepping, budgets, replay receipts and STOP/export checks.
-- MCP exposes `observe()` and `step(actions)`. Each observation returns
+- MCP exposes `observe(actions=[])` and `step(actions)`. Each observation returns
   metadata followed by two PNGs in order, current RGB and the matching
   Depth visualization. This includes the initial observation, open corridors
   and repeat observations at the same heading. Metadata includes the
@@ -29,11 +29,19 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   a measured obstruction. `forward_clearance_unknown` reports missing Depth
   in a sweep with nearby risk. Both describe the current view. The forward
   action still checks live Depth before moving.
-  step executes an ordered list of allowed atomic actions and returns receipts.
-  A list containing both forward and turn or tilt actions is rejected.
-  After any turn or tilt, call observe and wait for the new view before
-  submitting a separate forward step call.
-  It refreshes RGB-D before a tool call's initial forward and checks each
+  Omit observation actions or pass an empty list for a fresh view in place.
+  Pass TURN_LEFT, TURN_RIGHT, LOOK_UP or LOOK_DOWN to observe in order, then
+  review the final frame. Each executed turn or tilt costs one atomic action.
+  `step` accepts MOVE_FORWARD and an optional final STOP and returns the action receipt followed by the final RGB and matching Depth. An interrupted batch includes the latest captured view when a new frame is available, even if live Depth prevented all movement.
+  Either call accepts an optional `evidence` string of up to 160 characters
+  for a newly visible instruction landmark and its spatial relation. The receipt
+  attaches the model's note to the last RGB observation shown before the call.
+  The tool log retains every submission. Route rechecks show the latest note
+  and an active map history query can return the last three. The final report
+  includes the observed stopping cue or null. These notes inform route review
+  and never enter the RGB-D mapper.
+  Use `observe()` for a fresh view or if the receipt reports a missing view.
+  The controller refreshes RGB-D before a tool call's initial forward and checks each
   subsequent forward against the preceding action's new frame. Coherent Depth
   inside the nominal body's one-step sweep yields `FORWARD_BLOCKED` before the
   action is issued. Nearer-term advisory risk outside that sweep allows one
@@ -42,8 +50,21 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   For each attempted forward, the controller uses the robot's own planar
   displacement along the initial heading. Less than 20% of the nominal
   step yields `LOW_FORWARD_PROGRESS` and interrupts the batch. A retry in
-  that heading requires a new `observe()`. When pose is unavailable, exact
-  unchanged RGB still yields `NO_VISUAL_PROGRESS`. `step()` returns text.
+  that heading requires review of the latest view. When pose is unavailable, exact
+  unchanged RGB still yields `NO_VISUAL_PROGRESS`. A short step, side slide,
+  stall or unchanged RGB ends the current batch and reports
+  `contact_risk=possible_contact`. A new view is required before another forward.
+  In active mode an unverifiable displacement before a queued forward ends
+  the batch with `MOTION_UNVERIFIED`. A separately requested single step still
+  receives a live Depth check. Both forward and terminal calls include the captured RGB-D when available.
+  When the map cannot register the step to the episode origin, active mode
+  can still register the adjacent level RGB-D pair. A verified slide or short
+  forward stops the batch and is logged with `motion_source=adjacent_rgbd`.
+  The relative measurement never enters the map or revisit history.
+  A reliable map warning can identify the side of the first contacted cells.
+  `mapped_clearance_margin` is a visual advisory when a measured cell crosses
+  the configured margin and nominal sweep contact lies just beyond the step.
+  It does not veto the forward action.
   Only when useful, `step()` also returns `motion_hint`: cumulative and net
   turn degrees since the last forward that made progress, plus batch turn
   degrees if the batch alone turned >=180 degrees.
@@ -51,15 +72,26 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   forward stalls (within 16 actions) are expressed as angles **relative to
   the current view**.
   After two measured forward steps in the same direction, a turn of at least
-  150° from that direction prompts `ROUTE_RECHECK`. The next two successful
+  150° from that direction prompts `ROUTE_RECHECK`. During the review,
+  `prior_travel_bearing_deg` gives the previous direction of travel relative to
+  the current heading from reliable RGB-D poses (right positive). Without
+  a usable pose pair, only commanded turns since that heading are reported.
+  The reference stays fixed across the first reviewed forward. The next two successful
   forward moves each require a fresh observation and a separate batch. Verify
   the next route landmark before committing to the new direction.
 - `look_down_for_clearance` suggests inspecting the low edge of a currently
-  measured near obstacle. Use one `LOOK_DOWN` and observe the new RGB-D
+  measured near obstacle. Use one `LOOK_DOWN` and inspect the returned RGB-D
   view. Tilt further if more evidence is needed, then restore pitch.
   At most one straight step can reuse the low-view check. Check Depth on
   both sides and at the nearest corner before entering a narrow gap.
-  Near people or crowded passages, observe between single forward steps.
+  Near people or crowded passages, observe between single forward steps. A
+  reviewed person box cut off at a side or bottom border plus a current,
+  reliably mapped blocked sweep prompts a one-time review for that evidence
+  and stance. The receipt gives the image region, clipped borders and mapped
+  sweep entry distance. Live Depth checks still apply on a retry.
+  A person-box refusal captures one fresh RGB-D in place. The risk carries the
+  ID of the frame it describes. When the picture changes, the controller checks
+  changed near-field returns before asking the model to identify the person again.
   Open corridors still allow longer batches.
 - `pitch_deg` tracks commanded LOOK_UP/LOOK_DOWN actions. The controller uses
   robot pose internally and gives Codex relative motion feedback. Depth with
@@ -179,7 +211,7 @@ original structure:
 
 For this single-episode runner, `--archive-frames auto` (default) retains
 **all frames**. Explicit `--archive-frames critical` keeps the first and
-last images, movement evidence, and every image returned by `observe()`.
+last images, movement evidence, and every image returned to the model.
 A critical ZIP may omit frames required for per-action before/after replay;
 use `all` for complete offline playback. The uncompressed run directory
 always retains every original frame.
@@ -188,8 +220,8 @@ Replay Studio correlates the Codex MCP tool stream to the exact Habitat
 `tools.jsonl` and `steps.jsonl` sequence only when tool names and arguments
 agree; mismatches are left unlinked. On completed `observe()` events it
 shows **the actual RGB returned to Codex**, plus Depth marked as a model
-input only when the completed observe response actually included it. On `step()` events it shows the true
-before/after frames. Initial/thread-level Codex events remain unlinked.
+input only when the completed observe response actually included it. On `step()` events it shows the recorded
+before/after frames and identifies final RGB-D actually returned on completion. Initial/thread-level Codex events remain unlinked.
 The viewer omits duplicate base64 image bytes in JSON responses, while the
 original complete Codex event stream remains in the saved ZIP.
 
@@ -201,8 +233,8 @@ instruction and existing short navigation rules are written once to
 model instructions. This intentionally replaces Codex's built-in base
 instructions for the isolated navigation session. The initial user prompt
 only asks Codex to call `observe()`. Each `observe()` returns RGB, Depth and a
-short metadata text block that can include `front_obstacle_m`. `step()` accepts only an action list and
-returns a short text receipt without any image.
+short metadata text block that can include `front_obstacle_m`. `step()` accepts actions and an optional normalized person box for a forward
+move. The observation tool returns RGB-D after an ongoing view change.
 Replay shows simulator collisions and post-action distance on the atomic-action timeline when recorded.
 Codex manages the continuous model context internally: the CLI event log
 does not record the complete hidden per-model-call system/developer
@@ -318,6 +350,14 @@ python scripts/run_codex_batch.py \\
   --output-dir /workspace/agent-runs/codex-p2-random20
 ```
 
+For Phase 1 random batches, omitting `--split` samples uniformly without
+replacement across all 778 `val_seen` and 1,839 `val_unseen` episodes.
+`--episode-limit` is the total batch size and `--episode-start` applies to
+original IDs within each split. Sequential selection visits seen then unseen.
+Use `--split val_seen` to reproduce older seen-only random batches with the
+same seed. Explicit numeric IDs default to `val_seen`; specify the split to
+retest an unseen episode. The batch plan lists selected IDs by split.
+
 To retest specific validation episodes, list their original IDs separated by spaces:
 
 ```bash
@@ -379,7 +419,7 @@ depending on the Docker bind mount). Use `--no-auto-archive` to retain raw
 runs **without** generating the test diagnostic ZIP. Use
 `--archive-frames auto|all|critical|none` to control which RGB-D
 frames the ZIP contains; auto means **all for one episode** and
-**critical for multi-episode** batch runs. All model-seen observe frames
+**critical for multi-episode** batch runs. All model-seen RGB-D frames
 are always retained logically in critical mode. Exact duplicate NPZ
 snapshots are stored once with alias metadata, so Replay Studio can open
 every original observation ID, including from a ZIP. The full unmodified
@@ -455,9 +495,10 @@ exposes short event-driven summaries and three read-only geometry tools.
 Existing observe RGB and display Depth stay enabled.
 At level pitch, active mode can return `forward_warning` when the registered
 depth map puts an obstacle or height edge inside the next 0.25 m sweep.
-It warns on entering that risk along an approach, or after measured short
-forward progress or side slip along the same heading. A turn starts a new
-approach. An observation can present the warning before the action request.
+The contact distance, side and source describe the same swept cell(s).
+Historical occupancy alone is advisory (`historical_occupancy` in observations,
+`HISTORICAL_RISK` in queries). A current hazard later in the same step still
+triggers review. An observation can present the warning before the action request. The warning asks Codex to turn toward the usable passage centre and inspect both sides in the new RGB-D view before advancing.
 If fresh evidence first appears inside a step call, `REVIEW_DEPTH_WARNING`
 returns the unexecuted remainder. A reviewed warning allows one forward step
 subject to the usual live Depth checks. The reported metres are estimated
@@ -507,8 +548,18 @@ frame defines the optical axes. The map uses right/forward horizontal axes and
 positive-up heights in metres. Absolute heading and global loop closure are
 unavailable. ORB matches and depth-checked PnP initialize Open3D's tensor
 multi-scale Hybrid estimator. Only geometrically verified estimates fuse into
-the rolling grid. `DEGRADED` and `LOST` leave the current body pose and motion
-unknown. An optical-strip depth return during loss is still in the camera frame.
+the rolling grid. The initial frame defines the origin. When the initial depth
+cannot support registration, two later depth-backed views can recover that origin
+from its RGB features if their poses also agree with an independent Hybrid fit.
+While the global pose is unavailable, `local_camera_displacement_m` records
+verified adjacent camera translation when measurable. A broad near-floor patch and an independently observed upright surface
+can constrain small pitch and roll drift. A local forward body-obstacle check
+additionally requires support at the calibrated mount height. Otherwise the range
+query can report only optical-strip evidence. Global fusion resumes on recovery.
+Travel uses adjacent registration, including when a historical keyframe corrects
+the global position. Visited cells are connected only across an uncorrected
+registered segment. Traversing a fully enclosed old obstacle cell weakens its
+occupancy evidence once per observation while preserving current returns.
 
 A support patch and visible depth rays at several body heights are required to
 clear a cell. Log odds saturate at ±4. Foreground depth changes after camera
@@ -587,7 +638,7 @@ changes since the previous observation, and swept clearance. Older archives
 retain their original raster encoding.
 
 In `query_local_map`, `step_state` evaluates the next 0.25 m, while `state`
-covers the requested distance. `free_m` stops at the first unsupported cell
+covers the requested distance. Codex receives these status fields only for blocked or unknown regions. Positive VO and occupancy labels remain in the offline diagnostic records. The on-demand measurement `observed_prefix_m` stops at the first unsupported cell
 or risk. `obstacle_m` measures from the body centre to the nearest occupied
 cell surface in the swept corridor. `obstacle_source` distinguishes current
 view and retained history. `sweep_contact_m` measures body-centre travel up to
@@ -615,4 +666,14 @@ python scripts/compare_spatial_frames.py \
   --output-dir "../havln-workspace/$run-figures" \
   val_seen-57/obs_000000 val_seen-57/obs_000045 val_seen-452/obs_000116 val_seen-541/obs_000230
 python scripts/serve_agent_replay.py --output-dir "$runs/$run"
+```
+
+
+To compare pre-action map warnings and post-action contact feedback on a saved
+active-mode run, replay its original forward actions in the spatial environment.
+The simulator labels are read only by this offline evaluator. Remove
+`--episodes` to evaluate the full run.
+
+```bash
+docker exec -w /toolkit -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 -e OPENCV_FOR_THREADS_NUM=1 havln-cma /opt/havln-spatial/bin/python scripts/evaluate_contact_feedback.py /workspace/agent-runs/codex-p1-r100-2 --episodes 12 69 556 703 734
 ```

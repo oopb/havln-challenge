@@ -12,11 +12,28 @@ import numpy as np
 
 from havln_agent.perception import Camera, depth_image_url, image_url
 from havln_agent.replay_capture import ReplayRecorder
-from havln_agent.replay_server import ReplaySource, EpisodeReplay
+from havln_agent.replay_server import ReplaySource, EpisodeReplay, _episode_outcomes
 from scripts.pack_agent_diagnostics import pack
 
 
 class ReplayTests(unittest.TestCase):
+    def test_episode_filters_use_arrival_and_raw_collision_evidence(self):
+        ids = ['val_seen-1', 'val_seen-2', 'val_seen-3', 'val_seen-4']
+        report = {'splits': {'val_seen': {'episodes': [
+            dict(episode_id=1, success=True, collisions_count=1, reference_collision_count=1),
+            dict(episode_id=3, SR=0, CR=0),
+        ], 'observed_episodes': [dict(episode_id=2, success=False, collisions_count=0)]}}}
+        capture = self.root / 'traces' / ids[3]
+        capture.mkdir()
+        (capture / 'simulator_metrics.json').write_text(json.dumps(dict(
+            episode_id='4', split='val_seen', capture='live_habitat_measurements',
+            success=False, collisions_count=2)))
+        self.assertEqual(_episode_outcomes(ReplaySource(self.root), ids, report), {
+            ids[0]: dict(arrived=True, had_collision=True),
+            ids[1]: dict(arrived=False, had_collision=False),
+            ids[2]: {}, ids[3]: dict(arrived=False, had_collision=True),
+        })
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

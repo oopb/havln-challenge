@@ -11,7 +11,7 @@ import yaml
 from havln_agent.perception import Camera
 from havln_agent.rgbd_map.display import decode, render
 from havln_agent.rgbd_map.grid import RollingGrid, body_pose, changed_foreground
-from havln_agent.rgbd_map.memory import SpatialMemory
+from havln_agent.rgbd_map.memory import SpatialMemory, observation_summary
 from havln_agent.rgbd_map.odometry import RGBDFrame
 
 CFG = yaml.safe_load((Path(__file__).resolve().parents[1]/'configs/agent.yaml').read_text())['spatial_map']
@@ -90,6 +90,33 @@ class GeometryTests(unittest.TestCase):
         self.assertLessEqual(g.odds[z,x],0)
         g.integrate(a,pose(),(b,pose()),CAM,4)
         self.assertFalse((g.labels(8)==3).any())
+
+    def test_occluded_recent_hit_cannot_revert_to_old_free_after_expiry(self):
+        rgb,depth = room(pose())
+        grid = RollingGrid(10,.05,3.)
+        old = RGBDFrame(rgb,depth,CAM,.2,5,0)
+        grid.integrate(old,pose(),None,CAM,0)
+        nearer = depth.copy()
+        nearer[62:100,80:111] = .09
+        occupied = RGBDFrame(rgb,nearer,CAM,.2,5,1)
+        x,z = grid.indices([0,.9])
+        grid.odds[z,x] = -4.
+        grid.confidence[z,x] = 2
+        grid.integrate(occupied,pose(),(old,pose()),CAM,1)
+        self.assertEqual(grid.labels(1)[z,x], 3)
+        blind = RGBDFrame(rgb,np.zeros_like(depth),CAM,.2,5,2)
+        grid.integrate(blind,pose(),(occupied,pose()),CAM,5)
+        self.assertEqual(grid.labels(5)[z,x], 0)
+
+    def test_measured_wall_stays_within_half_a_grid_cell(self):
+        rgb,depth = room(pose())
+        grid = RollingGrid(10,.05,3.)
+        grid.integrate(RGBDFrame(rgb,depth,CAM,.2,5,0),pose(),None,CAM,0)
+        z,x = np.nonzero(grid.labels(0)==2)
+        centres = (np.column_stack((x,z)) + grid.origin + .5)*grid.cell
+        front_wall = centres[(abs(centres[:,0])<.5) & (centres[:,1]>2.8),1]
+        self.assertGreater(len(front_wall),10)
+        np.testing.assert_allclose(front_wall,3.1,atol=.5*grid.cell+1e-6)
 
     def test_lower_floor_table_leg_and_missing_depth(self):
         # Raycast a floor 24 cm below nominal, a table and a thin vertical leg.
@@ -178,6 +205,103 @@ class GeometryTests(unittest.TestCase):
         labels[:]=1; labels[104,104]=2
         q=g.corridor(labels,center,np.ones(2)/np.sqrt(2),.1,.5)
         self.assertAlmostEqual(q["sweep_contact_m"],np.sqrt(2)*.175-.1,places=3)
+
+    def test_positive_quality_is_diagnostic_only_in_summary_and_bev(self):
+        labels = np.zeros((8, 8), dtype="uint8")
+        record = dict(quality="RELIABLE", turn_only=False, front={}, cell_m=.05, grid_cells=8,
+                      map_consistency={"state": "CONSISTENT"})
+        self.assertIsNone(observation_summary(record, False))
+        record["turn_only"] = True
+        self.assertNotIn("RELIABLE", observation_summary(record, False))
+        with patch("PIL.ImageDraw.ImageDraw.text") as text:
+            render(labels, record, diagnostics=False)
+            self.assertNotIn("RELIABLE", str(text.call_args_list))
+            self.assertNotIn("CONSISTENT", str(text.call_args_list))
+            render(labels, record)
+            self.assertIn("RELIABLE", str(text.call_args_list))
+            record["quality"] = "LOST"
+            render(labels, record, diagnostics=False)
+            self.assertIn("LOST", str(text.call_args_list))
+
+    def test_first_contact_side_is_relative_to_query_heading(self):
+        g = RollingGrid(10, .05, 3)
+        labels = np.ones((g.n, g.n), dtype="uint8")
+        center = np.array([.025, .025])
+        def side(direction):
+            return g.corridor(labels, center, np.array(direction), .10, .6).get("sweep_region")
+        labels[104, 101] = 2
+        self.assertEqual(side([0., 1.]), "right")
+        labels[104, 99] = 2
+        self.assertEqual(side([0., 1.]), "both_sides")
+        labels[104, 100] = 2
+        self.assertEqual(side([0., 1.]), "center")
+        labels[:] = 1
+        labels[101, 104] = 2
+        self.assertEqual(side([1., 0.]), "left")
+        self.assertIsNone(side([-1., 0.]))
+
+    def test_gravity_correction_needs_independent_surfaces_and_consistent_pose(self):
+        from havln_agent.rgbd_map.odometry import Odometry
+        rgb,depth = room(pose(pitch=-15))
+        frame = RGBDFrame(rgb,depth,CAM,.2,5.,0)
+        corrected = Odometry.align_to_surfaces(pose(x=.1,yaw=27,pitch=-13),frame)
+        np.testing.assert_allclose(corrected,pose(x=.1,yaw=27,pitch=-15),atol=.001)
+        conflicting = pose(pitch=10)
+        np.testing.assert_array_equal(Odometry.align_to_surfaces(conflicting,frame),conflicting)
+        # Remove everything except the floor. Its normal alone cannot disambiguate a ramp.
+        world_y = frame.points @ pose(pitch=-15)[1,:3]
+        depth[abs(world_y-CAM.camera_height)>.005] = 0
+        self.assertIsNone(RGBDFrame(rgb,depth,CAM,.2,5.,1).floor_pitch)
+
+    def test_contact_source_follows_sweep_entry_and_keeps_live_hazard(self):
+        g = RollingGrid(10,.05,3.)
+        labels = np.zeros_like(g.hits)
+        labels[105,100] = labels[104,102] = 2
+        g.current_hits = np.zeros_like(g.visited)
+        g.current_hits[104,102] = True
+        view = g.corridor(labels,np.zeros(2),np.array([0.,1.]),.10,1.)
+        self.assertEqual((view["obstacle_source"],view["sweep_region"]),("history","center"))
+        self.assertAlmostEqual(view["sweep_contact_m"],.15)
+        self.assertEqual(view["step_hazard"]["obstacle_source"],"current_view")
+        self.assertEqual(view["step_hazard"]["sweep_region"],"right")
+
+    def test_measured_traverse_retires_only_enclosed_historical_body_hits(self):
+        g = RollingGrid(10,.05,3.)
+        g.odds.fill(2.)
+        g.hit_height.fill(.5)
+        g.hit_height[102,100] = 1.6
+        crossed = g.traversed_cells(np.zeros(2),np.array([0.,.25]),.10,0.,1.5)
+        cells = set(zip(*crossed))
+        self.assertIn((103,100),cells)
+        self.assertNotIn((102,100),cells)
+        self.assertNotIn((103,102),cells)
+        self.assertTrue(g.visited[103,100])
+
+    def test_detached_view_requires_measured_pitch_for_body_hazard(self):
+        for pitch in (0,-20):
+            rgb,depth = room(pose(pitch=pitch))
+            depth[65:85,90:102] = .026
+            mapper = SpatialMemory(CAM,CFG)
+            mapper.vo = None
+            row = mapper.update(rgb,depth,0,0)
+            self.assertAlmostEqual(mapper.frame.floor_pitch,pitch,delta=.1)
+            self.assertEqual(row["front"]["step_state"],"BLOCKED")
+            self.assertEqual(row["front"]["terrain"],"UNKNOWN")
+            self.assertFalse(mapper.grid.visited.any())
+            row = mapper.update(rgb,np.full_like(depth,.026),1,1)
+            self.assertEqual(row["front"]["step_state"],"UNKNOWN")
+
+    def test_local_motion_measures_only_adjacent_level_views_without_reanchoring(self):
+        mapper = SpatialMemory(CAM, CFG)
+        before = RGBDFrame(*room(pose()), CAM, .2, 5, 10)
+        mapper.frame = RGBDFrame(*room(pose(.07, .20)), CAM, .2, 5, 11)
+        measured = mapper.adjacent_level_motion(before)
+        np.testing.assert_allclose(measured, [.07, .20], atol=.015)
+        self.assertEqual(mapper.quality, "LOST")
+        self.assertIsNone(mapper.pose)
+        self.assertIsNone(mapper.vo.last)
+        mapper.frame.index += 1
+        self.assertIsNone(mapper.adjacent_level_motion(before))
 
     def test_height_evidence(self):
         g=RollingGrid(10,.05,3.)
@@ -303,6 +427,53 @@ class OdometryTests(unittest.TestCase):
         self.assertTrue(row['stationary'])
         np.testing.assert_array_equal(odds,self.m.grid.odds)
 
+    def test_different_rgb_resolution_can_reuse_identical_frame_without_aliasing_input(self):
+        rgb, depth = room(pose())
+        rgb = rgb[::2,::2].copy()
+        self.m.update(rgb,depth,0,0.)
+        with patch("havln_agent.rgbd_map.memory.RGBDFrame", side_effect=AssertionError("rebuilt features")):
+            self.m.update(rgb.copy(),depth.copy(),1,1.)
+        self.assertEqual(self.m.frame.index,1)
+        old = self.m.frame
+        rgb[0,0] ^= 255
+        self.m.update(rgb,depth,2,2.)
+        self.assertIsNot(self.m.frame.points, old.points)
+
+    def test_lost_pairs_measure_local_motion_without_advancing_global_history(self):
+        rgb,z = room(pose())
+        self.m.update(np.zeros_like(rgb),z*0,0,0)
+        self.update(pose(),1)
+        row = self.update(pose(z=.15),2)
+        self.assertEqual(row["quality"],"LOST")
+        self.assertIsNone(row["world_from_camera"])
+        self.assertAlmostEqual(row["local_camera_displacement_m"],.15,delta=.025)
+        self.assertEqual(row["measured_path_m"],0)
+        self.assertFalse(self.m.grid.visited.any())
+
+    def test_missing_initial_depth_recovers_only_with_verified_origin(self):
+        rgb,z=room(pose())
+        self.m.update(rgb,z*0,0,0)
+        first=self.update(pose(),1)
+        self.assertIsNone(first["body"])
+        recovered=self.update(pose(z=.07),2)
+        self.assertEqual(recovered["registration"]["reason"],"verified_rgb_origin_resection")
+        np.testing.assert_allclose(self.m.pose[:3,3],[0.,0.,.07],atol=.02)
+        self.assertIsNone(recovered["moved_m"])
+
+    def test_loop_correction_does_not_draw_or_count_the_pose_jump(self):
+        self.update(pose(),0)
+        self.update(pose(),1)
+        previous = self.m.vo.last
+        self.m.vo.adjacent = np.eye(4)
+        traveled = self.m.travel
+        with patch.object(self.m.vo,"locate",return_value=(
+                pose(x=.55),"RELIABLE",dict(matched_key=0,reference=1),previous)):
+            row = self.update(pose(),2)
+        self.assertAlmostEqual(row["moved_m"],0.)
+        self.assertAlmostEqual(self.m.travel,traveled)
+        x,z = self.m.grid.indices([.275,0])
+        self.assertFalse(self.m.grid.visited[z,x])
+
     def test_identical_featureless_origin_cannot_validate_motion(self):
         rgb,depth = room(pose())
         rgb[:] = 0
@@ -336,7 +507,7 @@ class OdometryTests(unittest.TestCase):
     def test_geometric_relocalization_after_turn(self):
         for n,angle in enumerate(range(0,101,10)):
             row=self.update(pose(yaw=angle),n)
-            self.assertEqual(row['quality'],'RELIABLE',row['registration'])
+            self.assertEqual(row['quality'],'RELIABLE' if n else 'DEGRADED',row['registration'])
         rgb,z=room(pose())
         self.m.update(rgb,z*0,11,11)
         row=self.update(pose(),12)
@@ -350,7 +521,7 @@ class OdometryTests(unittest.TestCase):
         found=[]
         for i,z in enumerate(list(np.linspace(0,1.2,9))+list(np.linspace(1.05,0,8))):
             row=self.update(pose(z=z),i)
-            self.assertEqual(row["quality"],"RELIABLE",row["registration"])
+            self.assertEqual(row["quality"],"RELIABLE" if i else "DEGRADED",row["registration"])
             if row["registration"].get("verified_place") is not None:
                 found.append(i)
         self.assertTrue(found)

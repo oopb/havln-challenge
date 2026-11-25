@@ -32,6 +32,16 @@ def rasterize_patches(points, height, kind, ground, upper, normal, cell):
     """
     tag = kind[:-1,:-1]
     good = ((tag!=0)&(tag==kind[1:,:-1])&(tag==kind[:-1,1:])&(tag==kind[1:,1:]))
+    # Most near-field quads are smaller than one cell. If all four vertices
+    # are between the same adjacent grid-centre lines along either axis,
+    # neither triangle contains a cell centre (retain exact boundary cases).
+    for axis in (0, 1):
+        coord = points[..., axis] - .5
+        low = np.ceil(np.minimum(np.minimum(coord[:-1,:-1], coord[1:,:-1]),
+                                 np.minimum(coord[:-1,1:], coord[1:,1:])))
+        high = np.maximum(np.maximum(coord[:-1,:-1], coord[1:,:-1]),
+                          np.maximum(coord[:-1,1:], coord[1:,1:]))
+        good &= low <= high
     y,x = np.nonzero(good)
     if not len(x):
         return
@@ -100,6 +110,27 @@ class RollingGrid:
                 if shift:
                     layer.swapaxes(0,axis)[slice(-shift,None) if shift>0 else slice(None,-shift)] = fill
 
+    def traversed_cells(self, start, end, radius, floor, ceiling):
+        delta = end-start
+        length = np.linalg.norm(delta)
+        samples = np.linspace(start,end,int(np.ceil(2*length/self.cell))+1)
+        x,z = self.indices(samples).T
+        inside = (x>=0)&(z>=0)&(x<self.n)&(z<self.n)
+        self.visited[z[inside],x[inside]] = True
+        if length < self.cell:
+            return (), ()
+        lo,hi = self.indices([np.minimum(start,end)-radius,np.maximum(start,end)+radius])
+        lo,hi = np.maximum(lo,0),np.minimum(hi,self.n-1)
+        z,x = np.mgrid[lo[1]:hi[1]+1,lo[0]:hi[0]+1]
+        offsets = (np.stack([x,z],axis=-1)+self.origin+.5)*self.cell-start
+        t = np.clip((offsets @ delta)/(length*length),0,1)
+        # Only retire old endpoints wholly inside the measured sweep. A
+        # partially crossed edge cell may contain a wall just outside the body.
+        interior = np.linalg.norm(offsets-t[...,None]*delta,axis=-1)+self.cell/np.sqrt(2)<radius
+        h = self.hit_height[z,x]
+        stale = interior & (h>floor+.04)&(h<ceiling)&(self.odds[z,x]>0)
+        return z[stale],x[stale]
+
     def foot_height(self,center,radius):
         x,z = self.indices(center)
         span = max(1,int(np.ceil(radius/self.cell)))
@@ -109,7 +140,7 @@ class RollingGrid:
             return float(np.median(floor))
         return None
 
-    def integrate(self, frame, pose, previous, cam, stamp):
+    def integrate(self, frame, pose, previous, cam, stamp, *, traversed=False):
         center, _ = body_pose(pose,cam)
         self.roll(center)
         x,z = self.indices(center)
@@ -215,6 +246,10 @@ class RollingGrid:
         self.hit_height[z[obstacle],x[obstacle]] = height[obstacle]
         self.hits[fixed] = np.minimum(255,self.hits[fixed].astype(int)+1)
         # Dynamic returns override display/query immediately but do not erase a wall.
+        # A measured body-height endpoint contradicts older free evidence.
+        # If it disappears behind an occluder the cell must remain unknown
+        # until fresh rays verify clearance, including after dynamic expiry.
+        self.odds[fixed & (self.odds < 0)] = 0.
         self.odds[fixed & ~held & (self.hits>=2)] += .9
         # Inverse ray model: ground support plus measured free rays at several
         # body elevations. A high ray over a table/rail cannot erase the cell.
@@ -244,11 +279,17 @@ class RollingGrid:
             self.hits[cz,cx] = np.where(self.odds[cz,cx]>.65,self.hits[cz,cx],0)
         # One vote per cell per observation, with visibility at the old
         # endpoint reducing positive evidence only. It cannot certify free.
-        retired = cleared_by_depth & ~free & (self.odds>0)
+        if traversed:
+            start,_ = body_pose(previous[1],cam)
+            base = -previous[1][1,3]
+            crossed = self.traversed_cells(start,center,cam.robot_radius,
+                                           max(base,nominal),min(base,nominal)+cam.robot_height)
+            cleared_by_depth[crossed] = True
+        retired = cleared_by_depth & ~fixed & ~free & (self.odds>0)
         self.odds[retired] = np.maximum(0,self.odds[retired]-.65)
         self.odds[free] -= .65
-        compared = (prior_occupied|prior_free)&(free|(fixed & ~held))
-        conflict = (prior_occupied & free)|(prior_free & fixed & ~held)
+        compared = (prior_occupied|prior_free)&(free|retired|(fixed & ~held))
+        conflict = (prior_occupied & (free|retired))|(prior_free & fixed & ~held)
         total, disagree = int(compared.sum()),int(conflict.sum())
         self.consistency = dict(state=("UNKNOWN" if total<12 else
                                       "CONFLICT" if disagree>=4 and disagree/total>.2 else "CONSISTENT"),
