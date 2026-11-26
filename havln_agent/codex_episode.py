@@ -16,7 +16,7 @@ from PIL import Image
 
 from .habitat_adapter import read_current_observation, read_planar_pose
 from .perception import Geometry, adapt_observation, depth_image_url
-from .rgbd_map.annotations import anchor_note, surface_sample, visible_notes
+from .rgbd_map.annotations import anchor_note, relative_note, surface_sample, visible_notes
 from .replay_capture import ReplayRecorder
 from .submission_contract import atomic_json, check_rows
 from .simulator_evaluation import SimulatorMetricCapture, publish_run_metrics
@@ -164,6 +164,10 @@ class CodexEpisode:
                 row = self.mapper.update(observation.rgb, observation.depth, self.observation_count-1,
                                          observation.captured_at)
                 if row is not None:
+                    if self._recent_stalls and (row.get("quality") != "RELIABLE" or row.get("moved_m") is None
+                            or row.get("map_consistency", {}).get("state") == "CONFLICT"):
+                        # A gap in adjacent VO breaks the measured stance comparison.
+                        self._recent_stalls = [(i, h, None) for i, h, _ in self._recent_stalls]
                     self._append("spatial.jsonl", dict(row, action=action))
             except Exception as error:
                 # No partial or stale state may answer the next query.
@@ -363,7 +367,7 @@ class CodexEpisode:
 
         if not self.route_evidence or self.route_evidence[-1] != note:
             self.route_evidence.append(note)
-            del self.route_evidence[:-3]
+            del self.route_evidence[:-128]
         return note
 
     def observe(self, *, actions=None, include_depth=None, evidence=None, evidence_point=None):
@@ -392,12 +396,16 @@ class CodexEpisode:
         self._end_tool(ident, "observe", arguments, dict(info, status="OK"))
         return info, rgb, depth
 
-    def _observation_payload(self, include_depth=None):
-        """Review and encode the current captured frame without acquiring a second observation."""
-        frame = Image.fromarray(self.current.rgb)
+    @staticmethod
+    def _rgb_png(rgb):
+        frame = Image.fromarray(rgb)
         buffer = io.BytesIO()
         frame.save(buffer, format="PNG")
-        rgb_data = base64.b64encode(buffer.getvalue()).decode("ascii")
+        return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+    def _observation_payload(self, include_depth=None):
+        """Review and encode the current captured frame without acquiring a second observation."""
+        rgb_data = self._rgb_png(self.current.rgb)
         geometry = Geometry(self.current, self.camera, margin=0.0)
         obstacle = geometry.central_forward_obstruction()
         live = geometry.forward_body_risk()
@@ -524,6 +532,9 @@ class CodexEpisode:
             term = query_args.pop("evidence_text",None) if name=="query_navigation_history" else None
             if term is not None and (not isinstance(term,str) or not term.strip() or len(term)>80):
                 raise ValueError("evidence_text must be 1-80 characters")
+            recall = query_args.pop("include_evidence_rgb", False) if name == "query_navigation_history" else False
+            if type(recall) is not bool or (recall and term is None):
+                raise ValueError("include_evidence_rgb requires an evidence_text search")
             markers = visible_notes(self.map_notes,self.mapper.record) if self.map_notes else []
             if term is not None:
                 markers = [entry for entry in self.map_notes if term.strip().casefold() in entry["text"].casefold()][-5:]
@@ -533,7 +544,22 @@ class CodexEpisode:
             else:
                 answer = self.mapper.query(name, **query_args)
             if name == "query_navigation_history" and self.route_evidence and term is None:
-                answer["recent_evidence"] = list(self.route_evidence)
+                answer["recent_evidence"] = self.route_evidence[-3:]
+            if term is not None:
+                matches = [n for n in self.route_evidence if term.strip().casefold() in n["text"].casefold()]
+                anchored = {(m["observation_id"], m["text"]) for m in markers}
+                unplaced = [n for n in matches[-5:] if (n["observation_id"], n["text"]) not in anchored]
+                if unplaced:
+                    answer["unplaced_evidence"] = unplaced
+                if recall and (matches or markers):
+                    source = max(n["observation_id"] for n in matches[-1:] + markers[-1:])
+                    with np.load(self.directory / "observations" / (source + ".npz")) as saved:
+                        data = self._rgb_png(saved["rgb"])
+                    answer["historical_rgb_observation_id"] = source
+                record = self.mapper.record if markers else {}
+                if (record.get("observation_id") == self.current_id and record.get("quality") == "RELIABLE"
+                        and record.get("body") and record.get("map_consistency", {}).get("state") != "CONFLICT"):
+                    markers = [relative_note(m, record) for m in markers]
             if isinstance(answer, bytes):
                 data = base64.b64encode(answer).decode("ascii")
                 answer = {"pose": self.mapper.quality, "image": "bev"}
@@ -548,6 +574,10 @@ class CodexEpisode:
                 if answer.get(key) == "RELIABLE":
                     del answer[key]
             if name == "query_local_map":
+                if arguments.get("candidates") and arguments.get("angle_deg", 0) == 0:
+                    opening = Geometry(self.current, self.camera, margin=0.).opening_alignment(include_centered=True)
+                    if opening:
+                        answer["current_depth_opening"] = {k: v for k, v in opening.items() if k != "action"}
                 for key in ("state", "step_state"):
                     if answer.get(key) == "OBSERVED_FREE":
                         del answer[key]
@@ -564,6 +594,7 @@ class CodexEpisode:
             result = dict(answer, observation_id=self.current_id,
                           observation_age_s=round(max(0., time.monotonic()-self.mapper.stamp),2))
         except Exception as error:
+            data = None
             result = dict(status="TOOL_ERROR", pose="LOST", error=str(error)[:180],
                           observation_id=self.current_id)
         self._end_tool(ident,name,arguments,result)
@@ -606,14 +637,28 @@ class CodexEpisode:
         if batch_total >= 180:
             hint.update(batch_turn_total_deg=batch_total,
                         batch_turn_net_deg=batch_net)
-        recent = [(idx, heading) for idx, heading in self._recent_stalls
-                  if len(self.actions) - 1 - idx <= 16]
+        recent = []
+        record = self.mapper.record if self.spatial_mode == "active" and self.mapper else {}
+        body = record.get("body")
+        for idx, heading, anchor in self._recent_stalls:
+            recent_attempt = len(self.actions) - 1 - idx <= 16
+            if anchor is not None:
+                # Preserve the approach through in-place inspections only while VO
+                # still connects the two stances within one body radius.
+                point, yaw, path = anchor
+                if (body is not None and record.get("quality") == "RELIABLE" and record.get("observation_id") == self.current_id
+                        and record.get("map_consistency", {}).get("state") != "CONFLICT"):
+                    bearing = (yaw - body[2] + 180) % 360 - 180
+                    if ((recent_attempt or abs(bearing) <= self.camera.hfov / 2)
+                            and record["measured_path_m"] - path <= self.camera.robot_radius
+                            and np.linalg.norm(point - body[:2]) <= self.camera.robot_radius):
+                        recent.append(bearing)
+                    continue
+            if recent_attempt:
+                recent.append((heading - self._heading_deg + 180) % 360 - 180)
         if recent:
             # R positive, L negative, relative to the *current* camera heading.
-            hint["recent_stall_directions_deg"] = [
-                (heading - self._heading_deg + 180) % 360 - 180
-                for _, heading in recent
-            ]
+            hint["recent_stall_directions_deg"] = [round(float(angle), 1) for angle in recent]
         return hint or None
 
     def _revisited_approach(self, before, after):
@@ -770,7 +815,11 @@ class CodexEpisode:
             if not interruption and self._route_recheck_steps:
                 self._route_recheck_steps -= 1
             if interruption:
-                self._recent_stalls.append((index, self._heading_deg))
+                anchor = None
+                if (rgbd_before is not None and position_after is not None and "measured_path_m" in self.mapper.record
+                        and self.mapper.record.get("map_consistency", {}).get("state") != "CONFLICT"):
+                    anchor = (position_after.copy(), rgbd_before["body"][2], self.mapper.record["measured_path_m"])
+                self._recent_stalls.append((index, self._heading_deg, anchor))
                 self._recent_stalls = self._recent_stalls[-2:]
                 self._stalled_heading = heading if interruption == "LOW_FORWARD_PROGRESS" else None
                 if not self._stall_depth_used:
@@ -779,7 +828,8 @@ class CodexEpisode:
             else:
                 self._turn_total_deg = 0.0
                 self._turn_net_deg = 0.0
-                self._recent_stalls.clear()
+                if progress is not None or self.spatial_mode != "active":
+                    self._recent_stalls.clear()
                 self._stalled_heading = None
                 self._stall_depth_pending = False
                 self._stall_depth_used = False

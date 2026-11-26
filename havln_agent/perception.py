@@ -349,7 +349,7 @@ class Geometry:
                     check_mode='fast_live_depth_body_sweep',
                     diagnostic_tool='inspect_geometry' if state != 'EXECUTABLE' else None)
 
-    def opening_alignment(self):
+    def opening_alignment(self, *, include_centered=False):
         """Look several steps ahead for two facing depth edges around the current path."""
         if self.pitch_deg != 0:
             return None
@@ -388,7 +388,7 @@ class Geometry:
         lx, rx, lz, rz = np.median(edges[consistent], axis=0)
         left_gap, right_gap = -lx - radius, rx - radius
         angle = math.degrees(math.atan2(rz - lz, rx - lx))
-        if min(left_gap, right_gap) >= 0.8 * radius and abs(angle) <= cam.turn_angle:
+        if not include_centered and min(left_gap, right_gap) >= 0.8 * radius and abs(angle) <= cam.turn_angle:
             return None
         tight = min(left_gap, right_gap)
         off_center = tight <= 0.4 * radius and abs(left_gap - right_gap) >= radius

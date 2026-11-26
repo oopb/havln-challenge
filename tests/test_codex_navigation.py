@@ -239,6 +239,14 @@ class CodexEpisodeTests(unittest.TestCase):
         ep.spatial_mode = "active"
         ep.mapper = SimpleNamespace(stamp=0, query=lambda name, **kwargs: {"quality": "LOST"})
         self.assertEqual(call("query_navigation_history")["recent_evidence"], [turn["evidence"], note])
+        recalled = server._dispatch("tools/call", {"name":"query_navigation_history",
+                    "arguments":{"evidence_text":"island","include_evidence_rgb":True}})["content"]
+        payload = json.loads(recalled[0]["text"])
+        self.assertEqual(payload["unplaced_evidence"], [turn["evidence"]])
+        self.assertEqual(payload["historical_rgb_observation_id"], first["observation_id"])
+        from PIL import Image
+        past = np.asarray(Image.open(io.BytesIO(base64.b64decode(recalled[1]["data"]))))
+        self.assertFalse(np.array_equal(past, ep.current.rgb))
         ep.spatial_mode, ep.mapper = "off", None
         final_view = call("observe")
         stop = call("step", actions=["STOP"], evidence="Inside the doorway beside the bed.")
@@ -276,6 +284,17 @@ class CodexEpisodeTests(unittest.TestCase):
         marker = info("query_navigation_history",evidence_text="cabinet")["map_evidence"][0]
         self.assertEqual((marker["kind"],marker["observation_id"]),("observed_surface",first))
         np.testing.assert_allclose(marker["xz_m"],[.1625,1.],atol=.001)
+        self.assertAlmostEqual(marker["planar_distance_m"], 1., places=2)
+        self.assertLess(marker["bearing_right_deg"], 0.)
+        recall = call("query_navigation_history", evidence_text="CABINET", include_evidence_rgb=True)
+        self.assertEqual(json.loads(recall[0]["text"])["historical_rgb_observation_id"], first)
+        from PIL import Image
+        with np.load(ep.directory / "observations" / (first + ".npz")) as saved:
+            np.testing.assert_array_equal(Image.open(io.BytesIO(base64.b64decode(recall[1]["data"]))), saved["rgb"])
+        self.assertEqual(ep._last_observed_id, second)
+        self.assertEqual(len(call("query_navigation_history", evidence_text="cabinet")), 1)
+        self.assertEqual(len(call("query_navigation_history", evidence_text="absent", include_evidence_rgb=True)), 1)
+        self.assertEqual(info("query_navigation_history", include_evidence_rgb=True)["status"], "TOOL_ERROR")
         # Missing depth cannot place a landmark at the centre of a doorway.
         mapper.frame.depth[6,8] = 0.
         third = info("observe",evidence="Door beyond",evidence_point=[.5,.5])["observation_id"]
@@ -1331,6 +1350,25 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertNotIn("motion_hint", cleared)
         self.assertEqual(len(agent.actions), 5)
 
+    def test_measured_stall_survives_in_place_inspection_only(self):
+        ep = self.controller
+        ep.actions = ["TURN_LEFT"] * 19
+        ep.spatial_mode = "active"
+        ep.mapper = SimpleNamespace(record=dict(observation_id=ep.current_id, measured_path_m=.01,
+                                    quality="RELIABLE", body=[0., 0., 30.]))
+        ep._recent_stalls = [(0, 0., (np.zeros(2), 15., 0.))]
+        self.assertEqual(ep._motion_hint(())["recent_stall_directions_deg"], [-15.])
+        ep.mapper.record["body"][2] = 180.
+        self.assertIsNone(ep._motion_hint(()))
+        ep.mapper.record["body"][2] = 30.
+        ep.mapper.record["body"][0] = .25
+        self.assertIsNone(ep._motion_hint(()))
+        ep.mapper.record["body"][0] = 0.
+        ep.mapper.record["measured_path_m"] = .25
+        self.assertIsNone(ep._motion_hint(()))
+        ep.mapper.record["quality"] = "LOST"
+        self.assertIsNone(ep._motion_hint(()))
+
     def test_tiny_normal_actions_do_not_add_motion_hint_or_change_export(self):
         first = self.controller.observe(actions=["TURN_LEFT"])[0]
         self.assertNotIn("motion_hint", first)
@@ -1781,6 +1819,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertIn("unverified_side", PROMPT)
         self.assertIn("occluded_side", PROMPT)
         self.assertIn(
+            "End a forward batch before the requested crossing or stopping position. Compare views one step at a time until the position first matches. "
             "At a plausible endpoint, check the required stopping position from your current stance. "
             "Once the final movement and position are confirmed, stop there even if optional scenery or activities differ. "
             "If asked to stop atop the final set of stairs, verify you have crossed that set and are on its "

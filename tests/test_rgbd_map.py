@@ -265,6 +265,15 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(view["step_hazard"]["obstacle_source"],"current_view")
         self.assertEqual(view["step_hazard"]["sweep_region"],"right")
 
+    def test_tied_historical_and_current_contacts_report_only_measured_flank(self):
+        g = RollingGrid(10,.05,3.)
+        labels = np.zeros_like(g.hits)
+        labels[104,99] = labels[104,101] = 2
+        g.current_hits = np.zeros_like(g.visited)
+        g.current_hits[104,101] = True
+        view = g.corridor(labels,np.array([.025,.025]),np.array([0.,1.]),.10,1.)
+        self.assertEqual((view["obstacle_source"],view["sweep_region"]),("current_view","right"))
+
     def test_measured_traverse_retires_only_enclosed_historical_body_hits(self):
         g = RollingGrid(10,.05,3.)
         g.odds.fill(2.)

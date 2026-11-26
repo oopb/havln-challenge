@@ -26,7 +26,6 @@ from havln_agent.codex_usage import (compare_rate_limits, format_quota_summary,
 from scripts.run_codex_episode import archive_codex_run, MCP_IMPORT_PROBE
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_SPATIAL_WORKERS_PER_GPU = 8
 
 
 def _docker(args, command, **options):
@@ -54,8 +53,6 @@ def validate_options(parser, args):
         parser.error("--timeout-seconds must be in 1..14400")
     if args.batch < 1:
         parser.error("--batch must be a positive number of processes per GPU")
-    if args.spatial_workers_per_gpu < 1:
-        parser.error("--spatial-workers-per-gpu must be positive")
     if not args.gpu_ids or len(set(args.gpu_ids)) != len(args.gpu_ids) or min(args.gpu_ids) < 0:
         parser.error("--gpu-ids must be distinct nonnegative integers")
     if not Path(args.output_dir).is_absolute() or args.output_dir == "/":
@@ -132,16 +129,9 @@ def build_child_command(args, split, episode_id, gpu):
     ]
 
 
-def workers_per_gpu(args):
-    if getattr(args, "spatial_mode", "off") in ("active", "passive"):
-        return min(args.batch, getattr(args, "spatial_workers_per_gpu", DEFAULT_SPATIAL_WORKERS_PER_GPU))
-    return args.batch
-
-
 def run_batch(args, episodes, tempdir):
     """Use threads only to supervise fully isolated child processes."""
-    limit = workers_per_gpu(args)
-    locks = {gpu: threading.BoundedSemaphore(limit) for gpu in args.gpu_ids}
+    locks = {gpu: threading.BoundedSemaphore(args.batch) for gpu in args.gpu_ids}
     processes = {}
     guard = threading.Lock()
     aborted = threading.Event()
@@ -185,7 +175,7 @@ def run_batch(args, episodes, tempdir):
             return dict(returncode=returncode, log_file=log_name,
                         gpu_id=gpu, seconds=round(time.monotonic() - started, 3))
 
-    workers = limit * len(args.gpu_ids)
+    workers = args.batch * len(args.gpu_ids)
     print("Codex batch:", len(episodes), "episodes |", workers,
           "maximum simultaneous Codex sessions | GPU IDs:", args.gpu_ids,
           flush=True)
@@ -255,8 +245,6 @@ def main(argv=None):
     parser.add_argument("--batch", type=int, default=1,
                         help="Concurrent Codex/Habitat subprocesses PER GPU")
     parser.add_argument("--spatial-mode", choices=("off","baseline","passive","active"), default="off")
-    parser.add_argument("--spatial-workers-per-gpu", type=int, default=DEFAULT_SPATIAL_WORKERS_PER_GPU,
-                        help="Limit simultaneous active/passive mapping sessions per GPU (default %(default)s)")
     parser.add_argument("--gpu-ids", type=int, nargs="+", default=[0])
     parser.add_argument("--max-steps", type=int, default=128)
     parser.add_argument("--timeout-seconds", type=int, default=2400)
@@ -301,9 +289,6 @@ def main(argv=None):
     print("Candidate episodes:", eligible_counts, flush=True)
     print("Episode selection:", mode,
           "| count:", len(selected), "| IDs by split:", by_split, flush=True)
-    if workers_per_gpu(args) < args.batch:
-        print("Mapping concurrency:", workers_per_gpu(args), "active sessions per GPU;",
-              "remaining episodes queue before their session timer starts.", flush=True)
     if args.preflight:
         return 0
 
@@ -322,7 +307,7 @@ def main(argv=None):
             "episode_limit": len(selected),
             "random_episodes": args.random_episodes,
             "selection_seed": args.seed,
-            "batch_per_gpu": workers_per_gpu(args), "requested_batch_per_gpu": args.batch,
+            "batch_per_gpu": args.batch, "requested_batch_per_gpu": args.batch,
             "spatial_mode": args.spatial_mode, "gpu_ids": args.gpu_ids,
             "max_steps": args.max_steps, "model": args.model,
             "reasoning_effort": args.reasoning_effort,

@@ -77,6 +77,14 @@ def corridor(grid, labels, center, direction, radius, limit, step, margin):
         # Distance, flank, surface type and provenance refer to the same contact.
         travel = first(mask,t)
         cells = mask & np.isclose(t,travel,rtol=0,atol=1e-7)
+        # At equal sweep entry, describe the measured hazard's own flank.
+        # Merging an old cell on the opposite flank can falsely close a gap.
+        if np.any(cells & (state==5)):
+            cells &= state==5
+        elif np.any(cells & (state==3)):
+            cells &= state==3
+        elif np.any(cells & current):
+            cells &= current
         sides = (lo[cells]+.5*grid.cell) @ lateral
         half = .5*grid.cell*np.abs(lateral).sum()
         if np.all(sides < -half):

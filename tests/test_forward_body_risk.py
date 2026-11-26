@@ -135,8 +135,14 @@ class ForwardBodyRiskTests(unittest.TestCase):
             self.assertGreater(alignment["range_m"], 2 * cam.forward_step)
         frame[75:190, :118] = 0.4
         self.assertIsNone(Geometry(observed(frame), cam, 0).opening_alignment())
+        self.assertIsNone(Geometry(observed(frame), cam, 0).opening_alignment(include_centered=True))
         frame[75:190, :73] = 0.105  # centered, parallel approach
-        self.assertIsNone(Geometry(observed(frame), cam, 0).opening_alignment())
+        geom = Geometry(observed(frame), cam, 0)
+        self.assertIsNone(geom.opening_alignment())
+        measured = geom.opening_alignment(include_centered=True)
+        self.assertAlmostEqual(measured["range_m"], 1.05)
+        self.assertAlmostEqual(measured["left_gap_m"], .36, places=2)
+        self.assertAlmostEqual(measured["right_gap_m"], .35, places=2)
 
     def test_side_occlusion_requires_valid_depth_beyond_a_near_flank(self):
         depth = np.full((256, 256), 0.4, dtype=np.float32)

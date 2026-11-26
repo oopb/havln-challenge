@@ -77,7 +77,8 @@ MAP_TOOLS = [
             "angle_deg": {"type": "number", "minimum": -180, "maximum": 180},
             "distance_m": {"type": "number", "exclusiveMinimum": 0},
             "candidates": {"type": "boolean"}}),
-        (MAP_NAMES[1], "Measured motion, visits, nearest keyframe and visual notes.", {"evidence_text": {"type":"string","minLength":1,"maxLength":80,"description":"Optional text to find earlier mapped evidence across the episode."}}),
+        (MAP_NAMES[1], "Measured motion, visits, nearest keyframe and visual notes.", {"evidence_text": {"type":"string","minLength":1,"maxLength":80,"description":"Find a recorded visual note containing this phrase."},
+            "include_evidence_rgb": {"type":"boolean","description":"With evidence_text, return the latest matching historical RGB to compare landmarks or a crossing."}}),
         (MAP_NAMES[2], "Local BEV with numbered visual evidence markers and legend.", {}))]
 
 

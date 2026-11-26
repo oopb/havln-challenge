@@ -42,3 +42,14 @@ def visible_notes(entries, record):
             if len(visible)==5:
                 break
     return visible[::-1]
+
+
+def relative_note(entry, record):
+    """Locate the recorded viewpoint or surface relative to the current heading."""
+    x, z, yaw = record["body"]
+    dx, dz = np.asarray(entry["xz_m"]) - [x, z]
+    distance = float(np.hypot(dx, dz))
+    located = dict(entry, planar_distance_m=round(distance, 2))
+    if distance >= record["cell_m"]:
+        located["bearing_right_deg"] = round(float((np.degrees(np.arctan2(dx, dz)) - yaw + 180) % 360 - 180), 1)
+    return located

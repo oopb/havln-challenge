@@ -5,7 +5,6 @@ from pathlib import Path
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -176,7 +175,9 @@ class CodexBatchTests(unittest.TestCase):
                 with lock:
                     active[self.gpu] += 1
                     peaks[self.gpu] = max(peaks[self.gpu], active[self.gpu])
-                time.sleep(0.035)
+                    if all(n == args.batch for n in active.values()):
+                        all_started.set()
+                all_started.wait(timeout=3)
                 with lock:
                     active[self.gpu] -= 1
                 return 0
@@ -184,16 +185,15 @@ class CodexBatchTests(unittest.TestCase):
              patch("scripts.run_codex_batch.subprocess.Popen", FakePopen), \
              patch("scripts.run_codex_batch.subprocess.run",
                    return_value=SimpleNamespace(returncode=0)):
-            args.batch = 4
-            args.spatial_workers_per_gpu = 2
-            for mode in ("off", "active", "passive"):
+            args.batch = 12
+            for mode in ("off", "baseline", "active", "passive"):
+                all_started = threading.Event()
                 args.spatial_mode = mode
                 peaks = {0: 0, 1: 0}
-                results = run_batch(args, [("test", i) for i in range(1, 17)], work)
-                self.assertEqual(len(results), 16)
+                results = run_batch(args, [("test", i) for i in range(1, 49)], work)
+                self.assertEqual(len(results), 48)
                 self.assertTrue(all(x["returncode"] == 0 for x in results.values()))
-                expected = 4 if mode == "off" else 2
-                self.assertEqual(peaks, {0: expected, 1: expected})
+                self.assertEqual(peaks, {0: args.batch, 1: args.batch})
 
     def test_preflight_and_no_archive_flag_do_not_start_paid_model_unnecessarily(self):
         with patch("scripts.run_codex_batch.preflight"), \
@@ -212,7 +212,7 @@ class CodexBatchTests(unittest.TestCase):
                            "total_tokens": 123, "status": "complete"}}))):
             base = ["--output-dir", "/workspace/agent-runs/test-batch",
                     "--episode-start", "4", "--episode-limit", "1",
-                    "--batch", "64", "--no-auto-archive"]
+                    "--batch", "64", "--spatial-mode", "active", "--no-auto-archive"]
             self.assertEqual(main(base + ["--preflight"]), 0)
             reserve.assert_not_called()
             batch.assert_not_called()
@@ -220,7 +220,10 @@ class CodexBatchTests(unittest.TestCase):
             reserve.assert_called_once()
             batch.assert_called_once()
             self.assertEqual(batch.call_args.args[0].batch, 64)
-            self.assertEqual(save.call_args_list[0].args[2]["selection_mode"], "sequential")
+            plan = save.call_args_list[0].args[2]
+            self.assertEqual(plan["selection_mode"], "sequential")
+            self.assertEqual(plan["batch_per_gpu"], 64)
+            self.assertEqual(plan["requested_batch_per_gpu"], 64)
             save.reset_mock()
             only = ["--output-dir", "/workspace/agent-runs/only-ids", "--phase", "phase1",
                     "--split", "val_unseen", "--episode-ids", "17", "4", "--seed", "68",

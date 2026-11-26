@@ -46,7 +46,7 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   A depth hole or silhouette falls back to the viewpoint. A lost pose leaves
   the note as text only. The active BEV tool returns up to five in-window
   markers and their text. Use `query_navigation_history(evidence_text="desk")`
-  to search the latest 128 mapped notes across the episode. Replay overlays
+  to find mapped cues and recent unplaced notes. Located matches report planar distance and right-positive bearing from the current tracked stance, to the surface or to the original viewpoint as indicated by the marker kind. Add `include_evidence_rgb=true` to inspect the latest matching original RGB. Its observation ID is separate from the current tool receipt. Replay overlays
   notes after submission and can recover viewpoint-only markers from older
   logs containing a reliable pose. A person's marker describes a past sighting.
   Use `observe()` for a fresh view or if the receipt reports a missing view.
@@ -383,11 +383,10 @@ and takes the next `--episode-limit` available IDs. Random selection samples
 that range without replacement using `--seed`. Explicit selection validates
 every ID against the chosen split and keeps the supplied order in the plan.
 Use `--episode-ids` on its own without the start, limit, or random flags.
-In explicit mode `--seed` still sets the Habitat seed. The default is
-`--batch 1` process per GPU. For active or passive mapping the scheduler
-takes the smaller of `--batch` and `--spatial-workers-per-gpu` (default 8).
+In explicit mode `--seed` still sets the Habitat seed. In every mapping mode,
+`--batch` sets the maximum concurrent episodes per GPU and defaults to 1.
 For example, 64 selected episodes and `--batch 64 --gpu-ids 0 --spatial-mode active`
-start up to eight independent Codex/Habitat sessions at once. Each available
+start up to 64 independent Codex/Habitat sessions at once. Each available
 slot takes the next episode. Its wall-time budget starts when Codex launches.
 `batch_plan.json` records requested and effective per-GPU concurrency.
 
@@ -507,7 +506,7 @@ depth map puts an obstacle or height edge inside the next 0.25 m sweep.
 The contact distance, side and source describe the same swept cell(s).
 Historical occupancy alone is advisory (`historical_occupancy` in observations,
 `HISTORICAL_RISK` in queries). A current hazard later in the same step still
-triggers review. A history-only obstruction or a margin-only contact limits a forward batch to one reviewed step; a risk first seen mid-batch returns the current RGB-D before the next forward. An observation can present the warning before the action request. The warning asks Codex to turn toward the usable passage centre and inspect both sides in the new RGB-D view before advancing.
+triggers review. A history-only obstruction or a margin-only contact limits a forward batch to one reviewed step; a risk first seen mid-batch returns the current RGB-D before the next forward. An observation can present the warning before the action request. Historical occupancy asks Codex to inspect the indicated side in current RGB-D. A current warning asks it to re-centre and inspect both flanks. A straight-ahead `query_local_map(candidates=true)` can return the range and body-to-edge gaps of two opposing edges measured together in the current level Depth. These gaps describe the opening at that range.
 If fresh evidence first appears inside a step call, `REVIEW_DEPTH_WARNING`
 returns the unexecuted remainder. A reviewed warning allows one forward step
 subject to the usual live Depth checks. The reported metres are estimated
