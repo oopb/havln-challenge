@@ -1,9 +1,21 @@
 """SE(3) in OpenCV optical axes: right, down, forward. All depths are axial metres."""
 from collections import deque
+import os
+import subprocess
 
 import numpy as np
 
 from ..perception import focal_length, metric_depth
+
+
+def gpu_memory_snapshot():
+    """Physical GPU index, UUID, used and total MiB for offline fault diagnosis."""
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,memory.used,memory.total",
+                                 "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return result.stdout.strip().splitlines() if result.returncode == 0 else []
 
 
 def transform(points, matrix):
@@ -122,12 +134,23 @@ class Odometry:
         self.last = None
         self.adjacent = None
         self.resection_candidates = {}
+        self.first_gpu_failure = None
+        self.gpu_failure = {}
 
-    def tensor_image(self, frame, exclude):
+    def tensor_image(self, frame, exclude, device):
         o = self.o3d
         def image(a):
-            return o.t.geometry.Image(o.core.Tensor(np.ascontiguousarray(a), device=self.device))
+            return o.t.geometry.Image(o.core.Tensor(np.ascontiguousarray(a), device=device))
         return o.t.geometry.RGBDImage(image(frame.rgb), image(np.where(exclude,0.,frame.depth).astype("float32")))
+
+    def _hybrid(self, a, b, seed, source_mask, target_mask, device):
+        o = self.o3d
+        odo = o.t.pipelines.odometry
+        result = odo.rgbd_odometry_multi_scale(
+            self.tensor_image(a, source_mask, device), self.tensor_image(b, target_mask, device),
+            o.core.Tensor(a.K), o.core.Tensor(seed), depth_scale=1., depth_max=self.far+.001,
+            method=odo.Method.Hybrid)
+        return result.transformation.cpu().numpy()
 
     def match(self, a, b, flow=False, *, seed_flow=False):
         import cv2
@@ -200,17 +223,35 @@ class Odometry:
         stats = dict(features="seeded_flow" if seed_flow else "flow" if flow else "orb", matches=matches, inliers=count, tiles=tiles, residual_m=round(residual,4))
         if count < max(10,.4*matches) or tiles < 4 or residual > .05 or np.linalg.norm(t) > 1.5 or rotation_deg(seed)>85:
             return None, dict(stats, reason="weak_or_implausible_consensus")
-        o = self.o3d
-        odo = o.t.pipelines.odometry
+        source_mask = foreground_mask(a,b,seed)
+        target_mask = foreground_mask(b,a,np.linalg.inv(seed))
         try:
-            source = self.tensor_image(a,foreground_mask(a,b,seed))
-            target = self.tensor_image(b,foreground_mask(b,a,np.linalg.inv(seed)))
-            reg = odo.rgbd_odometry_multi_scale(source, target,
-                    o.core.Tensor(a.K), o.core.Tensor(seed), depth_scale=1., depth_max=self.far+.001,
-                    method=odo.Method.Hybrid)
-            T = reg.transformation.cpu().numpy()
+            T = self._hybrid(a, b, seed, source_mask, target_mask, self.device)
         except RuntimeError as error:
-            return None, dict(stats, reason="open3d_registration_failed", detail=str(error)[:160])
+            detail = str(error).strip()
+            stats.update(device=str(self.device), detail=detail)
+            if not str(self.device).startswith("CUDA:"):
+                return None, dict(stats, reason="open3d_registration_failed")
+            if self.first_gpu_failure is None:
+                self.first_gpu_failure = dict(frame=b.index, detail=detail, device=str(self.device),
+                                              visible_devices=os.getenv("CUDA_VISIBLE_DEVICES"),
+                                              gpu_memory_mib=gpu_memory_snapshot())
+            retried = self.gpu_failure.get("frame") == b.index and self.gpu_failure.get("cpu_retry", False)
+            self.gpu_failure = dict(frame=b.index, first_frame=self.first_gpu_failure["frame"],
+                                    device=str(self.device), detail=detail, cpu_retry=retried)
+            if self.first_gpu_failure["frame"] == b.index:
+                self.gpu_failure["first_failure"] = self.first_gpu_failure
+            resource_error = any(token in detail.lower() for token in (
+                "out of memory", "memory allocation", "memoryallocation", "alloc_failed",
+                "unable to create cublas handle", "out of resources"))
+            if retried or not resource_error:
+                return None, dict(stats, reason="open3d_registration_failed")
+            self.gpu_failure["cpu_retry"] = True
+            stats["registration_device"] = "CPU:0"
+            try:
+                T = self._hybrid(a, b, seed, source_mask, target_mask, self.o3d.core.Device("CPU:0"))
+            except RuntimeError as cpu_error:
+                return None, dict(stats, reason="open3d_registration_failed", cpu_detail=str(cpu_error))
         if not np.isfinite(T).all():
             return None, dict(stats, reason="nonfinite_registration")
         count, tiles, residual = quality(T)

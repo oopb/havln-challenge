@@ -13,7 +13,10 @@ EVIDENCE = {"type": "string", "minLength": 1, "maxLength": 160,
 
 EVIDENCE_POINT = {"type":"array","minItems":2,"maxItems":2,
                   "items":{"type":"number","minimum":0,"maximum":1},
-                  "description":"Optional [x,y] on one visible landmark surface in the evidence RGB (0..1). Otherwise record the viewpoint."}
+                  "description":"For a fixed landmark identifying a turn or STOP, mark a visible point [x,y] on its surface (0..1). For a crossing, omit to record your stance."}
+
+ROUTE_NEXT = {"type": "string", "minLength": 1, "maxLength": 120,
+              "description": "Only with evidence of a completed route turn or crossing: next relation from the instruction."}
 
 TOOLS = [
     {
@@ -27,7 +30,7 @@ TOOLS = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"evidence": EVIDENCE, "evidence_point": EVIDENCE_POINT, "actions": {"type": "array", "items": {"type": "string", "enum": [
+            "properties": {"evidence": EVIDENCE, "evidence_point": EVIDENCE_POINT, "route_next": ROUTE_NEXT, "actions": {"type": "array", "items": {"type": "string", "enum": [
                 "TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN"]}}},
             "additionalProperties": False,
         },
@@ -54,7 +57,7 @@ TOOLS = [
                         "MOVE_FORWARD", "STOP",
                     ]},
                 },
-                "evidence": EVIDENCE, "evidence_point": EVIDENCE_POINT,
+                "evidence": EVIDENCE, "evidence_point": EVIDENCE_POINT, "route_next": ROUTE_NEXT,
                 "person_box": {
                     "type": "array", "minItems": 4, "maxItems": 4,
                     "items": {"type": "number", "minimum": 0, "maximum": 1},
@@ -76,8 +79,9 @@ MAP_TOOLS = [
         (MAP_NAMES[0], "Measured corridor geometry, hazards and gaps in coverage. Angles are right-positive.", {
             "angle_deg": {"type": "number", "minimum": -180, "maximum": 180},
             "distance_m": {"type": "number", "exclusiveMinimum": 0},
-            "candidates": {"type": "boolean"}}),
-        (MAP_NAMES[1], "Measured motion, visits, nearest keyframe and visual notes.", {"evidence_text": {"type":"string","minLength":1,"maxLength":80,"description":"Find a recorded visual note containing this phrase."},
+            "surface_point": dict(EVIDENCE_POINT, description="Pictured [x,y] to measure camera-to-surface distance."),
+            "candidates": {"type": "boolean", "description":"Include measured openings and low-view height changes ahead. If the first tread stays hidden, inspect from another stance."}}),
+        (MAP_NAMES[1], "Measured motion, visits, nearest keyframe and visual notes.", {"evidence_text": {"type":"string","minLength":1,"maxLength":80,"description":"Match a note by phrase or select its exact observation ID."},
             "include_evidence_rgb": {"type":"boolean","description":"With evidence_text, return the latest matching historical RGB to compare landmarks or a crossing."}}),
         (MAP_NAMES[2], "Local BEV with numbered visual evidence markers and legend.", {}))]
 
@@ -115,7 +119,7 @@ class MCPServer:
             if name == "observe":
                 # Older clients may still send the previously advertised option.
                 include_depth = arguments.get("include_depth")
-                if (arguments.keys() - {"actions", "include_depth", "evidence", "evidence_point"} or
+                if (arguments.keys() - {"actions", "include_depth", "evidence", "evidence_point", "route_next"} or
                         ("include_depth" in arguments and type(include_depth) is not bool) or
                         ("actions" in arguments and not isinstance(arguments["actions"], list))):
                     raise ValueError("observe accepts actions, evidence and optional legacy include_depth")
@@ -129,12 +133,12 @@ class MCPServer:
                     content.append({"type": "image", "mimeType": "image/png", "data": image})
                 return {"content": content, "isError": info.get("status") == "TOOL_ERROR"}
             elif name == "step":
-                if arguments.keys() - {"actions", "person_box", "evidence", "evidence_point"}:
+                if arguments.keys() - {"actions", "person_box", "evidence", "evidence_point", "route_next"}:
                     raise ValueError("step expects actions, optional person_box and optional evidence")
                 with redirect_stdout(sys.stderr):
                     info, rgb_data, depth_data = self.episode.step(
                         arguments.get("actions"), person_box=arguments.get("person_box"),
-                        evidence=arguments.get("evidence"), evidence_point=arguments.get("evidence_point"), return_view=True)
+                        evidence=arguments.get("evidence"), evidence_point=arguments.get("evidence_point"), route_next=arguments.get("route_next"), return_view=True)
             else:
                 raise ValueError("Unknown navigation tool: " + str(name))
             content = [{"type": "text", "text": json.dumps(info, ensure_ascii=False)}]

@@ -46,7 +46,7 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   A depth hole or silhouette falls back to the viewpoint. A lost pose leaves
   the note as text only. The active BEV tool returns up to five in-window
   markers and their text. Use `query_navigation_history(evidence_text="desk")`
-  to find mapped cues and recent unplaced notes. Located matches report planar distance and right-positive bearing from the current tracked stance, to the surface or to the original viewpoint as indicated by the marker kind. Add `include_evidence_rgb=true` to inspect the latest matching original RGB. Its observation ID is separate from the current tool receipt. Replay overlays
+  to find mapped cues and recent unplaced notes. Located matches report planar distance and right-positive bearing from the current tracked stance, to the surface or to the original viewpoint as indicated by the marker kind. Add `include_evidence_rgb=true` to inspect the latest matching original RGB. Pass the note’s exact observation ID as `evidence_text` to select an earlier match. An unmatched search can return up to three recent notes without an image. Tracked history reports signed rise from the episode origin and, for located notes, from the recorded observing stance. Its observation ID is separate from the current tool receipt. Replay overlays
   notes after submission and can recover viewpoint-only markers from older
   logs containing a reliable pose. A person's marker describes a past sighting.
   Use `observe()` for a fresh view or if the receipt reports a missing view.
@@ -511,6 +511,29 @@ If fresh evidence first appears inside a step call, `REVIEW_DEPTH_WARNING`
 returns the unexecuted remainder. A reviewed warning allows one forward step
 subject to the usual live Depth checks. The reported metres are estimated
 travel until the mapped footprint intersects a hazard.
+
+Use `route_next` with an evidence note after a completed turn or crossing to retain the next instruction relation and the original observation ID. An ordinary landmark note leaves this checkpoint intact. History can retrieve its image even during tracking loss. A `surface_point` in a local query returns the measured camera-to-surface slant range on the last pictured frame, or null if unavailable.
+
+With a low view, straight-ahead candidate queries report measured height changes along visible headings. A single change is an edge. Consecutive changes of the same sign provide stair evidence. The reported lateral strips describe visible tread support at one cross section. Raised returns and missing strips can limit the approach. Level-view queries reuse the last low depth only at the same stance and heading. Repeated-approach hints report the overlapping fractions of the failed and proposed body sweeps outside the current footprint.
+
+Batch workers requeue one failed session initialization after the first wave only when the required MCP handshake closed before any CLI event or Habitat trace. These retries run serially. First-attempt diagnostics are under `startup-attempts/<split>-<id>/codex`; the retried episode uses its usual trace directory.
+
+A straight-ahead candidate query can return `step_inspection` when evidence
+within the next footprint is missing. Routine views identify unresolved depth regions; the fixed blind area below a level camera alone adds no inspection request. After a measured RGB-D side slide, the receipt gives signed lateral motion (right positive). A straight candidate query before the next forward attempt can also report currently measured flank gaps around the swept body. Missing sides have no reported measurement. If a changed view drops a previously measured flank after a slide, the new view flags that loss of evidence once.
+The controller also reports a repeated stalled approach when the current and
+previously stalled headings project overlapping endpoint footprints at the same
+RGB-D-tracked stance and depth or map evidence still indicates a risk.
+
+Hybrid registration uses the configured device first. A CUDA resource error
+allows one CPU Hybrid retry for that observation under the same verification
+criteria. The diagnostic registration record logs the device, original error
+and first failure frame. To compare cold and warm GPU registration on a saved
+frame pair, run the following from the host. Add `--stagger-init` to serialize
+the cold phase of the probe.
+
+```bash
+docker exec -w /toolkit -e CUDA_VISIBLE_DEVICES=0 -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 havln-cma /opt/havln-spatial/bin/python scripts/probe_spatial_concurrency.py /workspace/agent-runs/codex-p1-r100-8/traces/val_seen-697 --frames 0 3 --workers 64
+```
 
 Run the offline next-step prediction comparison from the host checkout.
 

@@ -23,6 +23,8 @@ def anchor_note(note, record, sample, mount_xz, number):
         return None
     x,z,yaw = record["body"]
     entry = dict(note,id=number,kind="viewpoint",xz_m=[x,z],view_yaw_deg=yaw)
+    if record.get("base_elevation_m") is not None:
+        entry["view_elevation_m"] = record["base_elevation_m"]
     if sample is not None and record.get("world_from_camera") is not None:
         pose = np.asarray(record["world_from_camera"])
         world = pose[:3,:3] @ sample + pose[:3,3]
@@ -50,6 +52,8 @@ def relative_note(entry, record):
     dx, dz = np.asarray(entry["xz_m"]) - [x, z]
     distance = float(np.hypot(dx, dz))
     located = dict(entry, planar_distance_m=round(distance, 2))
+    if entry.get("view_elevation_m") is not None and record.get("base_elevation_m") is not None:
+        located["rise_since_view_m"] = round(record["base_elevation_m"] - entry["view_elevation_m"], 2)
     if distance >= record["cell_m"]:
         located["bearing_right_deg"] = round(float((np.degrees(np.arctan2(dx, dz)) - yaw + 180) % 360 - 180), 1)
     return located

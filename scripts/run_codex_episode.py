@@ -21,6 +21,9 @@ from havln_agent.codex_usage import (compare_rate_limits, format_quota_summary, 
                                      summarize_token_usage)
 
 
+MCP_STARTUP_RETRY = 75
+
+
 PROMPT = """You are the sole navigation agent for ONE HA-VLN episode. Reach the instructed destination without collisions. Use only havln.observe and havln.step. Begin with observe.
 
 Issue one tool call at a time. Use observe() to look in place, or pass TURN/LOOK actions to observe to see the final view. Use step for MOVE_FORWARD and final STOP. Inspect the returned view before advancing.
@@ -33,7 +36,7 @@ If look_down_for_clearance appears or a nearby furniture base, door frame, or st
 
 Keep the robot near the centre of the usable passage and align its heading down that line before advancing. Re-centre early after turns, leaving clearance on both sides. While still several steps outside a doorway or furniture gap, move to a clear staging position facing its middle. Align with the passage centerline or parallel to the furniture edge. Check both sides in Depth before entry. Do not cut diagonally across a doorway, narrow gap, or furniture corner. Leave side clearance and keep your heading until the whole body has cleared the corner or door frame. In tight areas, take one MOVE_FORWARD, then inspect the returned frame. People can move between views. When passing close, supply their person_box from current RGB. If limbs cross your next step or disappear at its near edge, choose a wider line. Keep a safe gap and keep moving when clear.
 
-Follow the instruction in order. When a view clearly confirms a new route landmark, crossing or final position, include one short evidence note on your next observe or step call. Tie the visible cue to your position and the route segment it confirms. Omit guesses and repeated cues. At similar openings, identify the specified landmark from the approach before committing to its turn. Before STOP, check the last confirmed cue and the required next relation; seeing a landmark across a room does not establish arrival beside it. Follow landmarks in order. After a detour, use the last confirmed landmark to resume the unfinished segment toward the next unverified landmark. Interpret left/right at the place specified in the route. At a fork, use short turn batches to compare openings before entering. Count repeated landmarks from the specified end. Verify the approach direction and preceding landmark before accepting a lookalike sign, table or doorway. An inconclusive side look leaves the route direction unchanged. If ROUTE_RECHECK appears, prior_travel_bearing_deg gives the measured direction of prior travel (right positive). commanded_turn_from_prior_deg records only turns issued since that heading. Check the view and continue on the prior line while it fits the instruction. Return to the last confirmed junction if the expected landmark is still missing after checking the route ahead. Use motion_hint and the action receipt after a stall. Do not repeatedly retry a stalled direction.
+Follow the instruction in order. When a view clearly confirms a new route landmark, crossing or final position, include one short evidence note on your next observe or step call. Tie the visible cue to your position and the route segment it confirms. Omit guesses and repeated cues. At similar openings, identify the specified landmark from the approach before committing to its turn. Before STOP, check the last confirmed cue and the required next relation; seeing a landmark across a room does not establish arrival beside it. Follow landmarks in order. After a detour, use the last confirmed landmark to resume the unfinished segment toward the next unverified landmark. Interpret left/right at the place specified in the route. At a fork, use short turn batches to compare openings before entering. Count repeated landmarks from the specified end. Verify the qualifier, approach direction and preceding route transition before accepting a similar landmark. An inconclusive side look leaves the route direction unchanged. If ROUTE_RECHECK appears, prior_travel_bearing_deg gives the measured direction of prior travel (right positive). commanded_turn_from_prior_deg records only turns issued since that heading. Check the view and continue on the prior line while it fits the instruction. Return to the last confirmed junction if the expected landmark is still missing after checking the route ahead. Use motion_hint and the action receipt after a stall. Do not repeatedly retry a stalled direction.
 
 End a forward batch before the requested crossing or stopping position. Compare views one step at a time until the position first matches. At a plausible endpoint, check the required stopping position from your current stance. Once the final movement and position are confirmed, stop there even if optional scenery or activities differ. If asked to stop atop the final set of stairs, verify you have crossed that set and are on its top landing. An earlier landing is insufficient.
 
@@ -255,6 +258,8 @@ def collect_habitat_summary(args, trace):
         exists = subprocess.run(
             [args.docker_bin, "exec", args.container, "test", "-d", trace],
             text=True, capture_output=True, timeout=30, check=False)
+        if exists.returncode != 0 and (exists.returncode != 1 or exists.stderr.strip()):
+            return False, None, "Cannot verify Habitat trace directory"
         if exists.returncode != 0:
             return False, None, "No Habitat trace directory"
         result = subprocess.run(
@@ -268,6 +273,16 @@ def collect_habitat_summary(args, trace):
         return True, summary, None
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return False, None, str(error)
+
+
+def startup_failed_before_session(staged_dir, exit_code, warning):
+    if exit_code != 1 or warning != "No Habitat trace directory":
+        return False
+    if (staged_dir / "codex_events.jsonl").stat().st_size:
+        return False
+    error = (staged_dir / "codex_stderr.log").read_text(errors="replace")
+    return ("Failed to create session: required MCP servers failed to initialize: havln: "
+            "handshaking with MCP server failed: connection closed" in error)
 
 
 def collect_codex_audit(args, staged_dir, trace_exists, trace):
@@ -344,6 +359,7 @@ def main():
                         help="Optional container archive directory; defaults to sibling diagnostic-archives")
     parser.add_argument("--no-auto-archive", action="store_true",
                         help="Keep run traces only; do not create diagnostic ZIP")
+    parser.add_argument("--startup-retry", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--batch-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--preflight", action="store_true",
                         help="Check Codex/Docker/Habitat without model inference or output files")
@@ -386,7 +402,7 @@ def main():
     prompt = PROMPT
     if args.spatial_mode == "active":
         prompt = prompt.replace("Use only havln.observe and havln.step.",
-                                "Use havln.observe and havln.step. At an ambiguous branch or crossing, query_navigation_history with evidence_text and optional include_evidence_rgb to compare the original view. At a narrow opening, query_local_map(candidates=true) for measured flank gaps.")
+                                "Use havln.observe and havln.step. Mark fixed turning/stopping landmarks with evidence_point. Record route_next with evidence only after completing a turn or crossing. At an ambiguous branch or before an uncertain STOP, use history to check last_crossing and its next_relation; recall that observation ID with include_evidence_rgb=true if needed. For stairs query candidates in the low view, then compare measured rise.")
     system_prompt = (prompt.rstrip() + "\n\nRoute instruction for this episode:\n" +
                      instruction + "\n")
     system_prompt_file = staged_dir / "prompt.txt"
@@ -457,6 +473,14 @@ def main():
             "habitat_summary": summary,
             "export_valid": bool(summary and summary.get("completed")),
         }
+        retry = (args.batch_child and not args.startup_retry and not trace_exists and
+                 startup_failed_before_session(staged_dir, exit_code, warning))
+        audit_trace = trace
+        if retry:
+            audit_path = "startup-attempts/" + split + "-" + str(args.episode_id)
+            audit_trace = args.output_dir.rstrip("/") + "/" + audit_path
+            run_status["codex_usage_file"] = audit_path + "/codex/codex_usage.json"
+            run_status["retryable_startup_failure"] = True
         if warning:
             run_status["collection_warning"] = warning
         run_status["success"] = bool(
@@ -466,7 +490,7 @@ def main():
             encoding="utf-8")
 
         try:
-            collect_codex_audit(args, staged_dir, trace_exists, trace)
+            collect_codex_audit(args, staged_dir, trace_exists, audit_trace)
         except (OSError, subprocess.CalledProcessError,
                 subprocess.TimeoutExpired) as error:
             print("Unable to store Codex logs in --output-dir: " + str(error),
@@ -511,6 +535,8 @@ def main():
         if not args.batch_child:
             for line in format_quota_summary(usage["quota"]):
                 print(line)
+        if retry:
+            return MCP_STARTUP_RETRY
         return 0 if run_status["success"] and not archive_failed else 2
     finally:
         # If an unexpected error occurs before collection, do not silently

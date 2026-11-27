@@ -129,6 +129,8 @@ class SpatialMemory:
                     info["local_camera_displacement_m"] = round(float(np.linalg.norm(self.relative[:3,3])),4)
             else:
                 info = dict(reason="open3d_unavailable")
+            if self.vo and self.vo.gpu_failure.get("frame") == self.index:
+                info["gpu_failure"] = self.vo.gpu_failure.copy()
             vo_end = time.perf_counter()
             if self.pose is None:
                 pitch = self.frame.floor_pitch
@@ -304,6 +306,9 @@ class SpatialMemory:
     def history(self):
         out = {k:self.record.get(k) for k in ("quality","body","moved_m","stationary","measured_path_m",
                                                 "visited_cells_window","revisit","turn_only")}
+        if (self.record.get("quality") == "RELIABLE" and self.record.get("base_elevation_m") is not None
+                and self.record.get("map_consistency", {}).get("state") != "CONFLICT"):
+            out["rise_from_start_m"] = self.record["base_elevation_m"]
         if self.record.get("local_camera_displacement_m") is not None:
             out["local_camera_displacement_m"] = self.record["local_camera_displacement_m"]
         if self.pose is not None and self.vo.keys:

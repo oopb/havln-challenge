@@ -154,27 +154,35 @@ def aggregate_episodes(rows, split):
         raise ValueError('Unknown split: ' + str(split))
     if not isinstance(rows, list) or not rows:
         raise ValueError('Nonempty evaluated episodes required')
+    episodes = _validated_rows(rows)
+    denominator, cr_scope = _collision_denominator(episodes, split)
+    return _score_rows(episodes, denominator), episodes, cr_scope
+
+
+def _validated_rows(rows):
     episodes = [_episode_row(r) for r in rows]
-    ids = [r['episode_id'] for r in episodes]
-    if len(set(ids)) != len(ids):
+    if len({r['episode_id'] for r in episodes}) != len(episodes):
         raise ValueError('Duplicate scored episode_id')
-    n = len(episodes)
+    return episodes
+
+
+def _collision_denominator(episodes, split):
     flags = [r['human_influenced'] for r in episodes]
     if all(x is not None for x in flags):
-        denominator = sum(flags)
-        cr_scope = 'measured_human_influenced_episodes'
-    else:
-        denominator = HUMAN_BETA[split] * n
-        cr_scope = 'official_split_beta_scaled_to_sample'
+        return sum(flags), 'measured_human_influenced_episodes'
+    return HUMAN_BETA[split] * len(episodes), 'official_split_beta_scaled_to_sample'
+
+
+def _score_rows(episodes, denominator):
+    n = len(episodes)
     if denominator <= 0:
         raise ValueError('CR denominator is zero')
-    metrics = official_formula(
+    return official_formula(
         sum(r['SR'] for r in episodes) / n,
         sum(r['NE'] for r in episodes) / n,
         sum(r['CR'] for r in episodes) / denominator,
         sum(r['TCR'] for r in episodes) / n,
     )
-    return metrics, episodes, cr_scope
 
 
 def capture_score_row(row, split):
@@ -311,9 +319,12 @@ def summarize_split(split, run_ids, report=None, imported_from=None):
                         scored_rows.append(row)
                         reconstructed += 1
         if scored_rows:
-            episode_metrics, rows, cr_scope = aggregate_episodes(scored_rows, split)
+            rows = _validated_rows(scored_rows)
             per_episode = {r['episode_id']: r for r in rows}
             base['evaluated_episodes'] = len(rows)
+            base['per_episode'] = per_episode
+            denominator, cr_scope = _collision_denominator(rows, split)
+            episode_metrics = _score_rows(rows, denominator)
         if reconstructed:
             base['reconstructed_from_observed_episodes'] = reconstructed
             base['fully_scored_episodes'] = len(scored_rows)
@@ -389,6 +400,47 @@ def summarize_split(split, run_ids, report=None, imported_from=None):
         return base
 
 
+def _pooled_validation(by_split, source_name):
+    """Use split-qualified rows and sum CR exposure across the two validation splits."""
+    summaries = [by_split[s] for s in ('val_seen', 'val_unseen')]
+    rows = []
+    observed = []
+    requested = evaluated = complete = 0
+    denominator = 0.
+    sr_successes = 0.
+    sr_known = True
+    for summary in summaries:
+        group = list(summary['per_episode'].values())
+        n = max(summary['run_episodes'], summary.get('requested_episodes') or 0)
+        requested += n
+        evaluated += len(group)
+        complete += summary.get('captured_complete') or 0
+        rows.extend(group)
+        observed.extend(summary.get('observed_episodes', {}).values())
+        denominator += _collision_denominator(group, summary['split'])[0]
+        if len(group) == n:
+            sr_successes += sum(r['SR'] for r in group)
+        elif 'SR' in summary.get('available_run_metrics', {}):
+            sr_successes += n * summary['available_run_metrics']['SR']
+        else:
+            sr_known = False
+    result = dict(scope='pooled_validation', imported_from=source_name, authoritative=False,
+                  status='partial_metrics' if rows or observed or sr_known else 'missing_metrics',
+                  requested_episodes=requested, evaluated_episodes=evaluated,
+                  components=observed_components(observed), score=None, metrics=None,
+                  limitations=['合并分需两组全部所选任务的逐条评测依据。'])
+    if all(s.get('captured_complete') is not None for s in summaries):
+        result['captured_complete'] = complete
+    if requested and evaluated == requested and denominator > 0:
+        values = _score_rows(rows, denominator)
+        result.update(status='scored', metrics={k: values[k] for k in METRIC_KEYS},
+                      score=values['score'], navigation=values['navigation'], social=values['social'],
+                      social_factor=values['social_factor'], limitations=[])
+    elif sr_known and requested:
+        result['available_run_metrics'] = {'SR': sr_successes / requested}
+    return result
+
+
 def summarize_run(run_by_split, imported=None, source_name=None):
     reports = _reports(imported)
     result = {}
@@ -397,6 +449,8 @@ def summarize_run(run_by_split, imported=None, source_name=None):
     for split, report in reports.items():
         if split not in result:
             result[split] = summarize_split(split, [], report, source_name)
-    return dict(formula_id=FORMULA_ID, formula_url=RULE_URL, by_split=result,
+    combined = (_pooled_validation(result, source_name) if
+                all(run_by_split.get(s) for s in ('val_seen', 'val_unseen')) else None)
+    return dict(formula_id=FORMULA_ID, formula_url=RULE_URL, by_split=result, validation=combined,
                 scoring_basis='independent_evaluation_only',
                 official=False)

@@ -19,6 +19,39 @@ from scripts.run_codex_batch import (build_child_command, main, run_batch)
 
 
 class CodexBatchTests(unittest.TestCase):
+    def test_empty_handshake_failure_is_retried_only_after_first_wave(self):
+        from scripts.run_codex_episode import MCP_STARTUP_RETRY, startup_failed_before_session
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "codex_events.jsonl").write_text("")
+            (root / "codex_stderr.log").write_text(
+                "Failed to create session: required MCP servers failed to initialize: havln: "
+                "handshaking with MCP server failed: connection closed")
+            self.assertTrue(startup_failed_before_session(root, 1, "No Habitat trace directory"))
+            self.assertFalse(startup_failed_before_session(root, 1, "Cannot verify Habitat trace directory"))
+            (root / "codex_events.jsonl").write_text('{"type":"turn.started"}')
+            self.assertFalse(startup_failed_before_session(root, 1, "No Habitat trace directory"))
+            calls = []
+            class Process:
+                def __init__(self, command, **kwargs):
+                    calls.append(command)
+                    self.code = 0 if "--startup-retry" in command else (MCP_STARTUP_RETRY if command[0] == "1" else 2)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    pass
+                def wait(self):
+                    return self.code
+            args = SimpleNamespace(gpu_ids=[0], batch=1, docker_bin="docker", container="test", output_dir="/tmp/run")
+            with patch("scripts.run_codex_batch.build_child_command", side_effect=lambda a,s,i,g:[str(i)]), \
+                 patch("scripts.run_codex_batch.subprocess.Popen", Process), patch("scripts.run_codex_batch.subprocess.run"):
+                results = run_batch(args, [("test",1),("test",2)], work)
+            self.assertEqual(calls, [["1"], ["2"], ["1","--startup-retry"]])
+            self.assertEqual(results["1"]["returncode"], 0)
+            self.assertEqual(results["1"]["first_attempt"]["returncode"], MCP_STARTUP_RETRY)
+            self.assertNotIn("first_attempt", results["2"])
+
+
     def test_original_ids_are_unique_deterministic_and_bounds_checked(self):
         ids = list(range(1, 3409))
         self.assertEqual(select_ids(ids, 100, 3), [100, 101, 102])

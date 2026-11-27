@@ -221,6 +221,26 @@ class CodexEpisodeTests(unittest.TestCase):
         self.controller.observe()
         self.assertEqual(self.controller.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
 
+    def test_confirmed_crossing_survives_landmarks_and_missing_map(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        server = MCPServer(ep)
+        def call(name, **args):
+            return server._dispatch("tools/call", dict(name=name, arguments=args))["content"]
+        first = json.loads(call("observe")[0]["text"])["observation_id"]
+        call("observe", evidence="Through the arch, facing the aisle.", route_next="Enter the first left doorway")
+        call("observe", evidence="Another chair visible.")
+        ep.route_evidence.pop(0)  # older than the bounded text history
+        result = call("query_navigation_history", evidence_text=first, include_evidence_rgb=True)
+        info = json.loads(result[0]["text"])
+        self.assertEqual(info["last_crossing"]["next_relation"], "Enter the first left doorway")
+        self.assertEqual(info["historical_rgb_observation_id"], first)
+        self.assertEqual(info["historical_view_location"], "UNKNOWN")
+        self.assertEqual(len(result), 2)
+        bad = json.loads(call("step", actions=["STOP"], route_next="turn right")[0]["text"])
+        self.assertEqual(bad["status"], "TOOL_ERROR")
+        self.assertFalse(ep.done)
+
     def test_route_evidence_is_tied_to_seen_view_and_saved_across_actions(self):
         ep = self.controller
         ep.max_steps = 20
@@ -269,7 +289,8 @@ class CodexEpisodeTests(unittest.TestCase):
             mapper.frame = DepthFrame(depth,camera(),.2,5.)
             mapper.record = dict(observation_id="obs_%06d"%index,quality="RELIABLE",
                 body=[index*.1,0,0],world_from_camera=pose.tolist(),grid_cells=40,
-                cell_m=.1,origin_cell=[-20,-20],raster=encode(labels),checkpoint=True)
+                cell_m=.1,origin_cell=[-20,-20],raster=encode(labels),checkpoint=True,
+                base_elevation_m=-.25*index)
             return mapper.record
         ep.mapper = mapper
         mapper.update = update
@@ -283,8 +304,11 @@ class CodexEpisodeTests(unittest.TestCase):
         second = info("observe",evidence="Red cabinet",evidence_point=[.5,.5])["observation_id"]
         marker = info("query_navigation_history",evidence_text="cabinet")["map_evidence"][0]
         self.assertEqual((marker["kind"],marker["observation_id"]),("observed_surface",first))
+        self.assertAlmostEqual(info("query_local_map", surface_point=[.5,.5])["camera_to_surface_m"], 1., places=1)
+        self.assertEqual(info("query_local_map", surface_point=[-1,0])["status"], "TOOL_ERROR")
         np.testing.assert_allclose(marker["xz_m"],[.1625,1.],atol=.001)
         self.assertAlmostEqual(marker["planar_distance_m"], 1., places=2)
+        self.assertAlmostEqual(marker["rise_since_view_m"], -.25)
         self.assertLess(marker["bearing_right_deg"], 0.)
         recall = call("query_navigation_history", evidence_text="CABINET", include_evidence_rgb=True)
         self.assertEqual(json.loads(recall[0]["text"])["historical_rgb_observation_id"], first)
@@ -293,11 +317,17 @@ class CodexEpisodeTests(unittest.TestCase):
             np.testing.assert_array_equal(Image.open(io.BytesIO(base64.b64decode(recall[1]["data"]))), saved["rgb"])
         self.assertEqual(ep._last_observed_id, second)
         self.assertEqual(len(call("query_navigation_history", evidence_text="cabinet")), 1)
-        self.assertEqual(len(call("query_navigation_history", evidence_text="absent", include_evidence_rgb=True)), 1)
+        miss = call("query_navigation_history", evidence_text="absent", include_evidence_rgb=True)
+        self.assertEqual(len(miss), 1)
+        self.assertEqual(json.loads(miss[0]["text"])["recent_evidence"][-1]["observation_id"], first)
         self.assertEqual(info("query_navigation_history", include_evidence_rgb=True)["status"], "TOOL_ERROR")
         # Missing depth cannot place a landmark at the centre of a doorway.
         mapper.frame.depth[6,8] = 0.
-        third = info("observe",evidence="Door beyond",evidence_point=[.5,.5])["observation_id"]
+        third = info("observe",evidence="Door beyond cabinet",evidence_point=[.5,.5])["observation_id"]
+        self.assertEqual(info("query_navigation_history", evidence_text="cabinet",
+                              include_evidence_rgb=True)["historical_rgb_observation_id"], second)
+        self.assertEqual(info("query_navigation_history", evidence_text=first,
+                              include_evidence_rgb=True)["historical_rgb_observation_id"], first)
         parts = call("get_bev_image")
         marks = json.loads(parts[0]["text"])["markers"]
         self.assertEqual(parts[1]["mimeType"],"image/png")
@@ -907,6 +937,20 @@ class CodexEpisodeTests(unittest.TestCase):
                 self.assertEqual(poses(a, dict(b, **changes), a["observation_id"], b["observation_id"]),
                                  (None, None))
 
+    def test_after_slide_view_change_reports_disappearing_flank_once(self):
+        ep = self.controller
+        ep.observe()
+        ep._slide_right_m = -.07
+        ep._last_observed_gaps = {"right_edge": .024}
+        view, _, _ = ep.observe(actions=["TURN_LEFT"])
+        self.assertEqual(view["previous_flank_gap_m_now_unverified"], {"right_edge": .024})
+        view, _, _ = ep.observe()
+        self.assertNotIn("previous_flank_gap_m_now_unverified", view)
+        ep._slide_right_m = None
+        ep._last_observed_gaps = {"right_edge": .024}
+        view, _, _ = ep.observe(actions=["TURN_LEFT"])
+        self.assertNotIn("previous_flank_gap_m_now_unverified", view)
+
     def test_verified_local_slide_stops_batch_even_when_map_is_lost(self):
         ep = self.controller
         ep.spatial_mode = "active"
@@ -916,7 +960,7 @@ class CodexEpisodeTests(unittest.TestCase):
             mapper.record = dict(observation_id="obs_%06d" % index, quality="LOST", body=None)
             return mapper.record
         mapper.update = update
-        mapper.adjacent_level_motion = lambda before: np.array([.06, .24])
+        mapper.adjacent_level_motion = lambda before: np.array([-.06, .24])
         ep.mapper = mapper
         result, rgb, depth = ep.step(["MOVE_FORWARD"] * 2, return_view=True)
         self.assertEqual(result["executed"], ["MOVE_FORWARD"])
@@ -925,6 +969,14 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertTrue(rgb and depth)
         row = json.loads((ep.directory / "steps.jsonl").read_text())
         self.assertEqual((row["motion_source"], row["lateral_displacement_m"]), ("adjacent_rgbd", .06))
+        self.assertEqual((result["lateral_right_m"], row["lateral_right_m"]), (-.06, -.06))
+        mapper.stamp = 0
+        mapper.query = lambda *args, **kwargs: dict(step_state="UNKNOWN")
+        query = lambda: ep.map_query("query_local_map", {"candidates": True})[0]
+        self.assertEqual(query()["after_slide"], dict(last_lateral_right_m=-.06, measured_flank_gaps_m={}))
+        mapper.adjacent_level_motion = lambda before: np.array([0., .25])
+        ep.step(["MOVE_FORWARD"])
+        self.assertNotIn("after_slide", query())
         self.assertFalse(ep._junctions)
         self.assertIsNone(mapper.record["body"])
 
@@ -1350,14 +1402,40 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertNotIn("motion_hint", cleared)
         self.assertEqual(len(agent.actions), 5)
 
+    def test_missing_step_evidence_is_advisory_and_specific_to_the_view(self):
+        ep = self.controller
+        geom = Mock(pitch_deg=0, fx=8)
+        geom.unresolved_step_region.return_value = None
+        self.assertIsNone(ep._step_inspection(geom, check_below=False))
+        self.assertEqual(ep._step_inspection(geom)["region"], "below_level_view")
+        geom.unresolved_step_region.return_value = "left_edge"
+        geom.near_surface_at_lower_edge.return_value = False
+        self.assertEqual(ep._step_inspection(geom),dict(region="left_edge",action="inspect_indicated_region"))
+        geom.near_surface_at_lower_edge.return_value = True
+        self.assertEqual(ep._step_inspection(geom)["action"],"inspect_low_rgbd")
+        ep._low_view_depth = (-30, np.zeros((12,16)))
+        self.assertEqual(ep._step_inspection(geom)["action"],"inspect_from_new_heading")
+        geom.unresolved_step_region.return_value = None
+        ep._low_step_covered = True
+        self.assertIsNone(ep._step_inspection(geom))
+        geom.pitch_deg = -30
+        self.assertIsNone(ep._step_inspection(geom, "right_edge"))
+
     def test_measured_stall_survives_in_place_inspection_only(self):
         ep = self.controller
         ep.actions = ["TURN_LEFT"] * 19
         ep.spatial_mode = "active"
         ep.mapper = SimpleNamespace(record=dict(observation_id=ep.current_id, measured_path_m=.01,
                                     quality="RELIABLE", body=[0., 0., 30.]))
-        ep._recent_stalls = [(0, 0., (np.zeros(2), 15., 0.))]
+        ep._recent_stalls = [(0, 0., (np.zeros(2), 15., 0., np.zeros(2)))]
         self.assertEqual(ep._motion_hint(())["recent_stall_directions_deg"], [-15.])
+        self.assertNotIn("similar_stalled_approach", ep._motion_hint(()))
+        self.assertIn("similar_stalled_approach", ep._motion_hint((), live_risk=True))
+        self.assertEqual(ep._motion_hint((), historical_risk=True)["similar_stalled_approach"], "inspect_stalled_sweep")
+        ep.mapper.record["body"][2] = 56.
+        ep.mapper.record["body"][0] = .08
+        self.assertNotIn("similar_stalled_approach", ep._motion_hint((), live_risk=True))
+        ep.mapper.record["body"][0] = 0.
         ep.mapper.record["body"][2] = 180.
         self.assertIsNone(ep._motion_hint(()))
         ep.mapper.record["body"][2] = 30.
@@ -1441,7 +1519,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in replies], [1, 2, 3, 4])
         observe = replies[1]["result"]["tools"][0]
         self.assertEqual(observe["name"], "observe")
-        self.assertEqual(set(observe["inputSchema"]["properties"]), {"actions", "evidence", "evidence_point"})
+        self.assertEqual(set(observe["inputSchema"]["properties"]), {"actions", "evidence", "evidence_point", "route_next"})
         self.assertEqual(set(observe["inputSchema"]["properties"]["actions"]["items"]["enum"]),
                          {"TURN_LEFT", "TURN_RIGHT", "LOOK_UP", "LOOK_DOWN"})
         step_schema = replies[1]["result"]["tools"][1]["inputSchema"]

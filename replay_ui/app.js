@@ -510,6 +510,8 @@ function scoreRate(value) {
     (value * 100).toFixed(2) + '%' : '—';
 }
 function renderScoring(scoring) {
+  const combined = scoring?.scope === 'pooled_validation';
+  $('scoringHeading').textContent = combined ? 'HA-VLN 2.0 · Seen + Unseen 合并 Score' : 'HA-VLN 2.0 · 本地评测 Score';
   const scored = scoring && scoring.status === 'scored';
   const metrics = scored ? scoring.metrics : scoring?.available_run_metrics;
   $('officialScore').textContent = scored ? scoreNumber(scoring.score, 5) : '—';
@@ -566,7 +568,7 @@ function renderScoring(scoring) {
       (names[key] || key) + ' ' + c.episodes + '/' + scoring.requested_episodes).join('，');
   }
   $('scoreCoverage').textContent =
-    (scoring?.split || state.data?.scoring_split || '') +
+    (combined ? 'Seen + Unseen' : scoring?.split || state.data?.scoring_split || '') +
     (typeof scoring?.captured_complete === 'number' ?
       ' · 轨迹完整 ' + scoring.captured_complete + '/' +
         (scoring.requested_episodes || '?') + ' Episode' : '') +

@@ -175,6 +175,36 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(scored['by_split']['val_seen']['status'], 'scored')
             self.assertEqual(scored['by_split']['val_seen']['per_episode']['548']['TCR'], 4)
 
+    def test_pooled_validation_uses_split_identity_and_sums_cr_exposure(self):
+        def row(ident, ne, hits, **extra):
+            return dict(episode_id=ident, navigation_error_m=ne, success=True,
+                        adjusted_collision_count=hits, **extra)
+        report = dict(splits={
+            'val_seen': dict(episodes=[row('7', 6., 2, human_influenced=True)]),
+            'val_unseen': dict(episodes=[row('7', 0., 0), row('8', 3., 0)])})
+        selected = {'val_seen': ['7'], 'val_unseen': ['7', '8']}
+        summary = summarize_run(selected, report)
+        combined = summary['validation']
+        expected = official_formula(2/3, 3., 1/(1 + 2*HUMAN_BETA['val_unseen']), 2/3)
+        self.assertEqual(combined['evaluated_episodes'], 3)
+        self.assertAlmostEqual(combined['score'], expected['score'])
+        for key in ('SR', 'NE', 'CR', 'TCR'):
+            self.assertAlmostEqual(combined['metrics'][key], expected[key])
+        self.assertNotEqual(summary['by_split']['val_seen']['per_episode']['7']['NE'],
+                            summary['by_split']['val_unseen']['per_episode']['7']['NE'])
+
+    def test_missing_unseen_capture_preserves_coverage_without_composite(self):
+        report = dict(source='actual_live_habitat_measurements', splits={
+            'val_seen': dict(episodes=[dict(episode_id='7', navigation_error_m=1.,
+                                            success=True, adjusted_collision_count=0)], captured_complete=1),
+            'val_unseen': dict(episodes=[], failed_episode_ids=['7'], captured_complete=0)})
+        combined = summarize_run({'val_seen': ['7'], 'val_unseen': ['7']}, report)['validation']
+        self.assertEqual(combined['requested_episodes'], 2)
+        self.assertEqual(combined['evaluated_episodes'], 1)
+        self.assertEqual(combined['captured_complete'], 1)
+        self.assertIsNone(combined['score'])
+        self.assertEqual(combined['available_run_metrics']['SR'], .5)
+
     def test_missing_truth_not_mistaken_for_score_zero(self):
         payload = summarize_run({'val_seen':['1','2']})
         one = payload['by_split']['val_seen']

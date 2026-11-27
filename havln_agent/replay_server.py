@@ -808,7 +808,8 @@ def serve(source_path, host='127.0.0.1', port=8765, metrics_path=None):
                             if summary:
                                 # Only return this episode's evidence, not an
                                 # unrelated full split record for every visit.
-                                scoped = dict(summary)
+                                combined = scoring['validation'] if split in ('val_seen', 'val_unseen') else None
+                                scoped = dict(combined or summary)
                                 scoped['per_episode'] = (
                                     summary.get('per_episode', {}).get(
                                         episode[len(split)+1:]))

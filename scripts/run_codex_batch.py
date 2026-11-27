@@ -23,7 +23,7 @@ from havln_agent.codex_batch import select_episodes
 from havln_agent.submission_contract import SPLITS
 from havln_agent.codex_usage import (compare_rate_limits, format_quota_summary,
                                      read_rate_limits)
-from scripts.run_codex_episode import archive_codex_run, MCP_IMPORT_PROBE
+from scripts.run_codex_episode import archive_codex_run, MCP_IMPORT_PROBE, MCP_STARTUP_RETRY
 
 HERE = Path(__file__).resolve().parent
 
@@ -137,10 +137,10 @@ def run_batch(args, episodes, tempdir):
     aborted = threading.Event()
     completed = {}
 
-    def execute(index, episode):
+    def execute(index, episode, retry=False):
         split, episode_id = episode
         gpu = args.gpu_ids[index % len(args.gpu_ids)]
-        log_name = "worker-" + split + "-" + str(episode_id) + ".log"
+        log_name = "worker-" + split + "-" + str(episode_id) + ("-retry.log" if retry else ".log")
         local_log = Path(tempdir) / log_name
         returncode = 127
         with locks[gpu]:
@@ -153,7 +153,7 @@ def run_batch(args, episodes, tempdir):
                 log.flush()
                 try:
                     with subprocess.Popen(
-                            build_child_command(args, split, episode_id, gpu),
+                            build_child_command(args, split, episode_id, gpu) + (["--startup-retry"] if retry else []),
                             stdout=log, stderr=subprocess.STDOUT) as process:
                         with guard:
                             processes[episode] = process
@@ -185,6 +185,9 @@ def run_batch(args, episodes, tempdir):
         futures = {executor.submit(execute, i, (split, ident)):
                    str(ident) if single_split else f"{split}-{ident}"
                    for i, (split, ident) in enumerate(episodes)}
+        retryable = {}
+        by_ident = {str(ident) if single_split else f"{split}-{ident}": (i, (split, ident))
+                    for i, (split, ident) in enumerate(episodes)}
         try:
             for future in as_completed(futures):
                 ident = futures[future]
@@ -192,10 +195,25 @@ def run_batch(args, episodes, tempdir):
                     outcome = future.result()
                 except Exception as error:
                     outcome = dict(returncode=127, error=str(error)[:300])
+                if outcome["returncode"] == MCP_STARTUP_RETRY:
+                    retryable[ident] = outcome
+                    print("Episode", ident, ": MCP startup retry queued", flush=True)
+                    continue
                 completed[str(ident)] = outcome
                 print("Episode", ident, ":", "OK" if outcome["returncode"] == 0
                       else "FAILED", "|", len(completed), "/", len(episodes),
                       "| GPU", outcome.get("gpu_id"), flush=True)
+            # Retry singly after the first wave to avoid another burst of process starts.
+            for ident, first in retryable.items():
+                index, episode = by_ident[ident]
+                future = executor.submit(execute, index, episode, True)
+                futures[future] = ident
+                try:
+                    outcome = future.result()
+                except Exception as error:
+                    outcome = dict(returncode=127, error=str(error)[:300])
+                completed[ident] = dict(outcome, first_attempt=first)
+                print("Episode", ident, ": startup retry", "OK" if outcome["returncode"] == 0 else "FAILED", flush=True)
         except KeyboardInterrupt:
             aborted.set()
             print("Interrupt received: stopping active Codex episode processes...",

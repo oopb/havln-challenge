@@ -206,6 +206,16 @@ class GeometryTests(unittest.TestCase):
         q=g.corridor(labels,center,np.ones(2)/np.sqrt(2),.1,.5)
         self.assertAlmostEqual(q["sweep_contact_m"],np.sqrt(2)*.175-.1,places=3)
 
+    def test_history_reports_signed_rise_only_with_a_tracked_nonconflicting_pose(self):
+        memory = SpatialMemory.__new__(SpatialMemory)
+        memory.pose = None
+        for quality, consistency, expected in (
+                ("RELIABLE", "CONSISTENT", -1.4), ("DEGRADED", "NOT_COMPARED", None),
+                ("RELIABLE", "CONFLICT", None), ("LOST", "NOT_COMPARED", None)):
+            memory.record = dict(quality=quality, base_elevation_m=-1.4,
+                                 map_consistency=dict(state=consistency))
+            self.assertEqual(memory.history().get("rise_from_start_m"), expected)
+
     def test_positive_quality_is_diagnostic_only_in_summary_and_bev(self):
         labels = np.zeros((8, 8), dtype="uint8")
         record = dict(quality="RELIABLE", turn_only=False, front={}, cell_m=.05, grid_cells=8,
@@ -391,6 +401,36 @@ class OdometryTests(unittest.TestCase):
 
     def update(self,M,n):
         return self.m.update(*room(M),n,float(n))
+
+    def test_gpu_resource_retry_uses_same_pair_and_still_requires_geometry(self):
+        vo = self.m.vo
+        a, b = [RGBDFrame(*room(pose(z=z)),CAM,.2,5,i) for i,z in enumerate([0.,.10])]
+        vo.device = vo.o3d.core.Device("CUDA:0")
+        hybrid = vo._hybrid
+        message = "Open3D " + "x"*180 + " Unable to create cublas handle for device 0"
+        def fail_gpu(a, b, seed, foreground_a, foreground_b, device):
+            if str(device).startswith("CUDA"):
+                raise RuntimeError(message)
+            return hybrid(a, b, seed, foreground_a, foreground_b, device)
+        with patch.object(vo, "_hybrid", side_effect=fail_gpu) as register:
+            motion, stats = vo.match(a,b)
+            self.assertIsNotNone(motion)
+            self.assertAlmostEqual(motion[2,3], -.1, delta=.02)
+            self.assertEqual(stats["registration_device"], "CPU:0")
+            self.assertEqual(vo.gpu_failure["detail"], message)
+            self.assertEqual(vo.gpu_failure["first_frame"], 1)
+            self.assertIsNone(vo.match(a,b)[0])
+            self.assertEqual(sum(str(c.args[-1])=="CPU:0" for c in register.call_args_list), 1)
+
+        b.index += 1
+        with patch.object(vo,"_hybrid",side_effect=[RuntimeError(message),pose(z=2)]):
+            motion, stats = vo.match(a,b)
+            self.assertIsNone(motion)
+            self.assertEqual(stats["reason"], "hybrid_verification_failed")
+        b.index += 1
+        with patch.object(vo,"_hybrid",side_effect=RuntimeError("unsupported tensor dtype")) as register:
+            self.assertIsNone(vo.match(a,b)[0])
+            self.assertEqual(register.call_count,1)
 
     def test_full_turn_registers_same_wall(self):
         reliable = 0

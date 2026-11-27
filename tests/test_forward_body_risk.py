@@ -22,6 +22,32 @@ def observed(depth, pitch=0):
 
 
 class ForwardBodyRiskTests(unittest.TestCase):
+    def test_tread_evidence_requires_measured_ordered_surfaces(self):
+        from havln_agent.terrain import visible_treads
+        from types import SimpleNamespace
+        c = camera()
+        x, z = np.meshgrid(np.linspace(-.3,.3,121), np.linspace(.36,1.2,169))
+        def candidates(levels):
+            height = np.zeros_like(x)
+            planes = []
+            for lo, hi, h in levels:
+                mask = (z >= lo) & (z < hi)
+                height[mask] = h
+                planes.append(dict(flat_pixels=mask, mask=mask, height_m=h))
+            g = SimpleNamespace(camera=c, x=x, z=z, height=height, valid=np.ones_like(x,dtype=bool),
+                                support_planes=planes)
+            return [t for t in visible_treads(g) if t["bearing_right_deg"] == 0]
+        flat = (.36,.58,0.)
+        down = (.58,.85,-.17)
+        self.assertEqual(candidates([flat]), [])
+        self.assertEqual(candidates([flat,(.90,1.2,-.17)]), [])
+        self.assertEqual(candidates([flat,(.58,.85,-.45)]), [])
+        self.assertEqual(candidates([flat,down])[0]["successive_height_changes"], 1)
+        measured = candidates([flat, down, (.85,1.2,-.34)])[0]
+        self.assertEqual(measured["successive_height_changes"], 2)
+        self.assertEqual(measured["observed_body_strips"], 5)
+        self.assertAlmostEqual(measured["height_change_m"], -.17)
+
     def test_right_side_warning_without_centerline_obstruction(self):
         d = np.full((256, 256), 0.3, dtype=np.float32)
         # 0.4 m Depth at x≈+0.10 m, well outside the old ±0.025 m
