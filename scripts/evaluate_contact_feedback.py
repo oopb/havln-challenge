@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from havln_agent.codex_episode import CodexEpisode
-from havln_agent.perception import Camera
+from havln_agent.perception import Camera, Geometry, Observation
 from havln_agent.rgbd_map.memory import SpatialMemory
 from havln_agent.rgbd_map.odometry import RGBDFrame
 
@@ -74,18 +74,69 @@ def evaluate(trace, device, totals, elapsed):
     print(trace.name, dict(counts), flush=True)
 
 
+def evaluate_archived_drift(trace):
+    """Score the additional two-step warning on fixed, directly registered forwards."""
+    cam = Camera(**json.loads((trace / 'episode.json').read_text())['camera'])
+    spatial = {r['observation_id']: r for r in rows(trace / 'spatial.jsonl')}
+    labels = {r['step_index']: r for r in rows(trace / 'simulator_metrics.jsonl') if r['phase'] == 'action'}
+    counts = Counter()
+    prior = None
+    for step in rows(trace / 'steps.jsonl'):
+        if step['action'] != 'MOVE_FORWARD':
+            prior = None
+            continue
+        i = step['step']
+        group = 'hit' if labels[i]['metrics']['collisions']['is_collision'] else 'nonhit'
+        pre_id, post_id = (Path(step[k]).stem for k in ('input_file', 'post_file'))
+        pre, post = spatial[pre_id], spatial[post_id]
+        pose, end = CodexEpisode._registered_forward_poses(pre, post, pre_id, post_id)
+        if pose is None:
+            counts['no_direct_pair_' + group] += 1
+            prior = None
+            continue
+        position, heading = pose
+        delta = end - position
+        lateral = delta[0] * heading[1] - delta[1] * heading[0]
+        feedback = CodexEpisode.forward_motion_feedback(delta @ heading, lateral, cam.forward_step)
+        sample = (CodexEpisode.planar_drift_sample(pre, post, lateral, cam.forward_step)
+                  if feedback in (None, 'SIDE_SLIDE') else None)
+        counts['direct_pair_' + group] += 1
+        if feedback is None and sample is not None and prior is not None and sample * prior > 0:
+            with np.load(trace / step['input_file']) as f:
+                view = Observation(f['rgb'], f['depth'], '', 0., float(f['pitch_deg']))
+                # The preceding forward invalidated all previous same-stance low views.
+                flank = Geometry(view, cam, margin=0.).drift_flank_evidence(lateral, None)
+            if flank:
+                counts['added_warning_' + group] += 1
+                print(trace.name, 'action', i + 1, group, flank['region'])
+        prior = sample
+    return counts
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('run', type=Path)
-    cli.add_argument('--episodes', nargs='+', type=int)
+    cli.add_argument('--episodes', nargs='+', type=int, help='restrict to these val_seen episode IDs')
     cli.add_argument('--device', default='auto')
+    cli.add_argument('--archived-drift-only', action='store_true',
+                     help='score incremental warnings using saved RGB-D motion on both splits; no Open3D required')
     args = cli.parse_args()
     totals, elapsed = Counter(), []
-    traces = sorted((args.run / 'traces').glob('val_seen-*'))
+    pattern = 'val_*-*' if args.archived_drift_only else 'val_seen-*'
+    traces = sorted((args.run / 'traces').glob(pattern))
     if args.episodes:
         traces = [args.run / 'traces' / f'val_seen-{i}' for i in args.episodes]
     if not traces:
-        cli.error('No val_seen traces found')
+        cli.error('No matching traces found')
+    if args.archived_drift_only:
+        for trace in traces:
+            if not (trace / 'steps.jsonl').exists():
+                print(trace.name, 'skipped: no archived actions')
+                totals['traces_without_actions'] += 1
+                continue
+            totals.update(evaluate_archived_drift(trace))
+        print('TOTAL', dict(totals))
+        return
     for trace in traces:
         evaluate(trace, args.device, totals, elapsed)
     print('TOTAL', dict(totals), 'fallback_median_ms', round(float(np.median(elapsed)), 2) if elapsed else None)

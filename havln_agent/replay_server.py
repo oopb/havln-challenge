@@ -485,6 +485,9 @@ class EpisodeReplay:
         markers = self._map_markers(spatial)
         if markers:
             spatial = dict(spatial,map_evidence=markers)
+        if 'local_submap' in spatial:
+            local = spatial['local_submap']
+            spatial = dict(spatial,local_submap={k:v for k,v in local.items() if k!='raster'})
         return dict(event=ev, record=row, spatial={k:v for k,v in spatial.items() if k not in ('raster','update_evidence')},
                     decision=self.action_decisions.get(ev.get('step')) if kind == 'action' else None,
                     replay_supported=bool(
@@ -497,16 +500,22 @@ class EpisodeReplay:
         return visible_notes([v for first,v in self.map_notes if first<=index][-128:],record)
 
     @lru_cache(maxsize=8)
-    def _bev_labels(self, identifier):
+    def _bev_labels(self, identifier, local=False):
         from .rgbd_map.display import decode
-        record = self.spatial.get(identifier)
+        record = self.spatial.get(identifier, {})
+        if local:
+            record = record.get("local_submap", {})
         if not record or 'raster' not in record:
             raise FileNotFoundError('No spatial update for this observation')
         index = int(identifier[4:])
         updates = [record]
         while not updates[-1]['checkpoint'] and len(updates)<32:
             index -= 1
-            prior = self.spatial.get('obs_%06d' % index)
+            prior = self.spatial.get('obs_%06d' % index, {})
+            if local:
+                prior = prior.get('local_submap', {})
+                if prior.get('segment_start') != record['segment_start']:
+                    break
             if not prior or 'raster' not in prior:
                 break
             updates.append(prior)
@@ -521,6 +530,9 @@ class EpisodeReplay:
     def frame(self, identifier, channel='rgb', max_edge=0):
         if not re.fullmatch(r'obs_[0-9]+', identifier):
             raise KeyError('Invalid frame')
+        if channel == 'bev_local':
+            from .rgbd_map.display import render
+            return render(self._bev_labels(identifier,local=True),self.spatial[identifier]['local_submap'])
         if channel in ('bev','bev_class','bev_diff','bev_clearance','bev_cloud'):
             from .rgbd_map.display import cloud_colors, render
             labels = self._bev_labels(identifier)

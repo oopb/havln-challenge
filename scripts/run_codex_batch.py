@@ -6,8 +6,10 @@ session. Every result stays under --output-dir/traces/<split>-<id>, and only the
 parent may create a timestamped sibling diagnostic ZIP.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,7 +21,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from havln_agent.codex_batch import select_episodes
+from havln_agent.codex_batch import planned_splits, select_episodes
 from havln_agent.submission_contract import SPLITS
 from havln_agent.codex_usage import (compare_rate_limits, format_quota_summary,
                                      read_rate_limits)
@@ -56,7 +58,7 @@ def validate_options(parser, args):
     if not args.gpu_ids or len(set(args.gpu_ids)) != len(args.gpu_ids) or min(args.gpu_ids) < 0:
         parser.error("--gpu-ids must be distinct nonnegative integers")
     if not Path(args.output_dir).is_absolute() or args.output_dir == "/":
-        parser.error("--output-dir must be a new absolute container path")
+        parser.error("--output-dir must be an absolute container run path")
     if args.archive_dir and not Path(args.archive_dir).is_absolute():
         parser.error("--archive-dir must be an absolute container path")
     if args.phase == "phase2":
@@ -108,8 +110,10 @@ def copy_json(args, destination, payload, tempdir):
     filename.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
                         encoding="utf-8")
     subprocess.run([args.docker_bin, "cp", str(filename),
-                    args.container + ":" + destination],
+                    args.container + ":" + destination + ".partial"],
                    check=True, capture_output=True, text=True, timeout=90)
+    _docker(args, ["mv", "--", destination + ".partial", destination], check=True,
+            capture_output=True, text=True, timeout=45)
 
 
 def build_child_command(args, split, episode_id, gpu):
@@ -154,7 +158,8 @@ def run_batch(args, episodes, tempdir):
                 try:
                     with subprocess.Popen(
                             build_child_command(args, split, episode_id, gpu) + (["--startup-retry"] if retry else []),
-                            stdout=log, stderr=subprocess.STDOUT) as process:
+                            stdout=log, stderr=subprocess.STDOUT,
+                            pass_fds=getattr(args, "batch_lock_fds", ())) as process:
                         with guard:
                             processes[episode] = process
                         returncode = process.wait()
@@ -172,8 +177,27 @@ def run_batch(args, episodes, tempdir):
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 print("WARN: cannot save worker log for", episode_id, str(error),
                       flush=True)
-            return dict(returncode=returncode, log_file=log_name,
-                        gpu_id=gpu, seconds=round(time.monotonic() - started, 3))
+            outcome = dict(returncode=returncode, log_file=log_name,
+                           gpu_id=gpu, seconds=round(time.monotonic() - started, 3))
+            if (not retry and not aborted.is_set() and
+                    returncode not in (0, 130, -signal.SIGINT, -signal.SIGTERM)):
+                if returncode == MCP_STARTUP_RETRY:
+                    outcome["retry_reason"] = "incomplete"
+                else:
+                    try:
+                        result = _docker(args, ["python", "-m", "havln_agent.codex_batch",
+                                                "--output-dir", args.output_dir, "--prepare-worker-retry",
+                                                split, str(episode_id)], check=True, capture_output=True,
+                                         text=True, timeout=120)
+                        disposition = json.loads(result.stdout)
+                        outcome["retry_reason"] = disposition["reason"]
+                        if "prior_trace" in disposition:
+                            outcome["prior_trace"] = disposition["prior_trace"]
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                        outcome["retry_check_error"] = str(error)[:300]
+                        print("WARN: cannot verify or preserve failed attempt:", split, episode_id, error,
+                              flush=True)
+            return outcome
 
     workers = args.batch * len(args.gpu_ids)
     print("Codex batch:", len(episodes), "episodes |", workers,
@@ -181,39 +205,34 @@ def run_batch(args, episodes, tempdir):
           flush=True)
     executor = ThreadPoolExecutor(max_workers=workers)
     try:
-        single_split = len({split for split, _ in episodes}) == 1
+        single_split = not getattr(args, "mixed_plan", False) and len({split for split, _ in episodes}) == 1
         futures = {executor.submit(execute, i, (split, ident)):
-                   str(ident) if single_split else f"{split}-{ident}"
+                   (i, str(ident) if single_split else f"{split}-{ident}", None)
                    for i, (split, ident) in enumerate(episodes)}
-        retryable = {}
-        by_ident = {str(ident) if single_split else f"{split}-{ident}": (i, (split, ident))
-                    for i, (split, ident) in enumerate(episodes)}
         try:
-            for future in as_completed(futures):
-                ident = futures[future]
-                try:
-                    outcome = future.result()
-                except Exception as error:
-                    outcome = dict(returncode=127, error=str(error)[:300])
-                if outcome["returncode"] == MCP_STARTUP_RETRY:
-                    retryable[ident] = outcome
-                    print("Episode", ident, ": MCP startup retry queued", flush=True)
-                    continue
-                completed[str(ident)] = outcome
-                print("Episode", ident, ":", "OK" if outcome["returncode"] == 0
-                      else "FAILED", "|", len(completed), "/", len(episodes),
-                      "| GPU", outcome.get("gpu_id"), flush=True)
-            # Retry singly after the first wave to avoid another burst of process starts.
-            for ident, first in retryable.items():
-                index, episode = by_ident[ident]
-                future = executor.submit(execute, index, episode, True)
-                futures[future] = ident
-                try:
-                    outcome = future.result()
-                except Exception as error:
-                    outcome = dict(returncode=127, error=str(error)[:300])
-                completed[ident] = dict(outcome, first_attempt=first)
-                print("Episode", ident, ": startup retry", "OK" if outcome["returncode"] == 0 else "FAILED", flush=True)
+            while futures:
+                finished, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    index, ident, first = futures[future]
+                    try:
+                        outcome = future.result()
+                    except Exception as error:
+                        outcome = dict(returncode=127, error=str(error)[:300])
+                    if first is None and outcome.get("retry_reason") == "incomplete":
+                        retry = executor.submit(execute, index, episodes[index], True)
+                        futures[retry] = (index, ident, outcome)
+                        print("Episode", ident, ": incomplete attempt queued for retry", flush=True)
+                    else:
+                        if first is not None:
+                            outcome["first_attempt"] = first
+                        completed[ident] = outcome
+                        label = "OK" if outcome["returncode"] == 0 else "FAILED"
+                        if outcome.get("retry_reason") == "step_budget_exhausted":
+                            label += " (action budget exhausted)"
+                        print("Episode", ident, ": retry" if first else ":", label,
+                              "|", len(completed), "/", len(episodes),
+                              "| GPU", outcome.get("gpu_id"), flush=True)
+                    del futures[future]
         except KeyboardInterrupt:
             aborted.set()
             print("Interrupt received: stopping active Codex episode processes...",
@@ -230,7 +249,7 @@ def run_batch(args, episodes, tempdir):
                         process.send_signal(signal.SIGINT)
                     except ProcessLookupError:
                         pass
-            for future, ident in futures.items():
+            for future, (_, ident, first) in futures.items():
                 if future.cancelled():
                     completed[str(ident)] = dict(returncode=130, cancelled=True)
                 else:
@@ -239,6 +258,8 @@ def run_batch(args, episodes, tempdir):
                     except Exception:
                         completed[str(ident)] = dict(returncode=130,
                                                      interrupted=True)
+                if first is not None:
+                    completed[ident]["first_attempt"] = first
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
     return completed
@@ -275,7 +296,7 @@ def main(argv=None):
     parser.add_argument("--data-root", default="/data/havln2",
                         help="Dataset location INSIDE container")
     parser.add_argument("--output-dir", required=True,
-                        help="Fresh absolute container run root, e.g. /workspace/agent-runs/codex-batch-1")
+                        help="Absolute container run root; use an existing batch with --retry-incomplete")
     parser.add_argument("--archive-dir", default=None,
                         help="Container archive root (default: output-dir sibling diagnostic-archives)")
     parser.add_argument("--archive-frames",
@@ -284,37 +305,103 @@ def main(argv=None):
                         help="auto: all for one episode, critical for multiple")
     parser.add_argument("--no-auto-archive", action="store_true",
                         help="Keep raw run files without creating a diagnostic ZIP")
+    parser.add_argument("--retry-incomplete", action="store_true",
+                        help="Reuse the saved batch plan and rerun unfinished episodes with action budget remaining")
     parser.add_argument("--preflight", action="store_true",
                         help="Check prerequisites and episode selection only; no paid model calls")
     args = parser.parse_args(argv)
-    splits = validate_options(parser, args)
+    if args.retry_incomplete:
+        # Distinguish omitted options from explicit settings in the original command.
+        parser.set_defaults(phase=None, model=None, reasoning_effort=None, seed=None,
+                            max_steps=None, spatial_mode=None, batch=None, gpu_ids=None,
+                            timeout_seconds=None, data_root=None, no_auto_archive=None)
+        args = parser.parse_args(argv)
+    if not Path(args.output_dir).is_absolute() or args.output_dir == "/":
+        parser.error("--output-dir must be an absolute container run path")
     try:
+        if args.preflight:
+            return execute_batch(parser, args)
+        # Host owns the scheduler; inherit its advisory lock in running child
+        # supervisors so a killed parent cannot race their still-live episodes.
+        identity = args.container + ":" + os.path.normpath(args.output_dir)
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        lock_path = Path(tempfile.gettempdir()) / ("havln-batch-%s-%s.lock" % (os.getuid(), digest))
+        with lock_path.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                parser.error("Another batch is already running in this output directory")
+            args.batch_lock_fds = (lock.fileno(),)
+            return execute_batch(parser, args)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.error(str(getattr(error, "stderr", "") or error)[-1600:])
+
+
+def retry_info(args, prepare=False):
+    result = _docker(args, ["python", "-m", "havln_agent.codex_batch", "--output-dir", args.output_dir,
+                            "--prepare-retry" if prepare else "--inspect-retry"],
+                     check=True, capture_output=True, text=True, timeout=120)
+    return json.loads(result.stdout)
+
+
+def restore_options(parser, args, plan):
+    splits = planned_splits(plan)
+    for key, saved in (("phase", plan["phase"]), ("seed", plan["selection_seed"]),
+                       ("model", plan["model"]), ("reasoning_effort", plan["reasoning_effort"]),
+                       ("max_steps", plan["max_steps"]), ("spatial_mode", plan.get("spatial_mode", "off"))):
+        if getattr(args, key) not in (None, saved):
+            parser.error("--%s conflicts with the saved batch plan" % key.replace("_", "-"))
+        setattr(args, key, saved)
+    if ((args.split and list(splits) != [args.split])
+            or (args.episode_ids is not None and
+                (len(splits) != 1 or args.episode_ids != list(map(int, next(iter(splits.values()))))))
+            or (args.random_episodes and not plan.get("random_episodes"))
+            or (args.episode_start is not None and args.episode_start != plan.get("episode_start"))
+            or (args.episode_limit is not None and args.episode_limit != plan.get("episode_limit"))):
+        parser.error("Episode selection conflicts with the saved batch plan")
+    for key, saved in (("batch", plan["batch_per_gpu"]), ("gpu_ids", plan["gpu_ids"]),
+                       ("timeout_seconds", plan.get("timeout_seconds", 2400)),
+                       ("no_auto_archive", not plan.get("auto_archive", True)),
+                       ("data_root", plan.get("data_root", "/data/havln2"))):
+        if getattr(args, key) is None:
+            setattr(args, key, saved)
+    if "data_root" in plan and args.data_root != plan["data_root"]:
+        parser.error("--data-root conflicts with the saved batch plan")
+    args.mixed_plan = len(splits) > 1
+    validate_options(parser, args)
+
+
+def execute_batch(parser, args):
+    if args.retry_incomplete:
+        state = retry_info(args)
+        plan = state["plan"]
+        restore_options(parser, args, plan)
+        selected = [tuple(e) for e in state["pending"]]
+        count = sum(len(ids) for ids in planned_splits(plan).values())
+        pending = {split:[i for s,i in selected if s == split] for split in planned_splits(plan)}
+        exhausted = state["exhausted"]
+        print("Retry incomplete | valid exports:", count-len(selected)-len(exhausted),
+              "| exhausted without export:", len(exhausted), "| pending:", len(selected),
+              "| IDs by split:", pending, flush=True)
+        if not selected and state["finalized"]:
+            print("Batch already complete | valid action exports:", count, "/", count)
+            return 0
+        if selected:
+            preflight(args)
+    else:
+        splits = validate_options(parser, args)
         preflight(args)
         candidates = {split: discover_ids(args, split) for split in splits}
         selected = select_episodes(candidates, args.episode_start, args.episode_limit,
                                    args.random_episodes, args.seed, episode_ids=args.episode_ids)
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError,
-            subprocess.TimeoutExpired) as error:
-        parser.error("Batch preflight failed: " + str(error))
-    mode = "random" if args.random_episodes else "sequential"
-    if args.episode_ids is not None:
-        mode = "explicit"
-    by_split = {}
-    for split, ident in selected:
-        by_split.setdefault(split, []).append(ident)
-    eligible_counts = {split: sum(int(i) >= (args.episode_start or 1) for i in ids)
-                       for split, ids in candidates.items()}
-    print("Candidate episodes:", eligible_counts, flush=True)
-    print("Episode selection:", mode,
-          "| count:", len(selected), "| IDs by split:", by_split, flush=True)
-    if args.preflight:
-        return 0
-
-    with tempfile.TemporaryDirectory(prefix="havln-codex-batch-") as tempdir:
-        try:
-            reserve_output_directory(args)
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            parser.error("Output directory is not fresh or cannot be created: " + str(error))
+        mode = "explicit" if args.episode_ids is not None else "random" if args.random_episodes else "sequential"
+        by_split = {}
+        for split, ident in selected:
+            by_split.setdefault(split, []).append(ident)
+        eligible_counts = {split: sum(int(i) >= (args.episode_start or 1) for i in ids)
+                           for split, ids in candidates.items()}
+        print("Candidate episodes:", eligible_counts, flush=True)
+        print("Episode selection:", mode, "| count:", len(selected), "| IDs by split:", by_split, flush=True)
         plan = {
             "architecture": "codex_batch_v1",
             "started_utc": datetime.now(timezone.utc).isoformat(),
@@ -328,29 +415,45 @@ def main(argv=None):
             "batch_per_gpu": args.batch, "requested_batch_per_gpu": args.batch,
             "spatial_mode": args.spatial_mode, "gpu_ids": args.gpu_ids,
             "max_steps": args.max_steps, "model": args.model,
+            "timeout_seconds": args.timeout_seconds, "data_root": args.data_root,
             "reasoning_effort": args.reasoning_effort,
             "auto_archive": not args.no_auto_archive,
         }
         if len(by_split) == 1:
             split, ids = next(iter(by_split.items()))
             plan.update(split=split, selected_episode_ids=ids)
-        copy_json(args, args.output_dir + "/batch_plan.json", plan, tempdir)
-        copy_json(args, args.output_dir + "/run_status.json",
-                  {"agent_path": "codex_batch_v1", "success": False,
-                   "status": "in_progress", "official_submission": False}, tempdir)
-        before = read_rate_limits(args.codex_bin)
+    if args.preflight:
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="havln-codex-batch-") as tempdir:
         worker_results = {}
-        try:
-            worker_results = run_batch(args, selected, tempdir)
-        finally:
-            after = read_rate_limits(args.codex_bin)
-            quota = {"before": before, "after": after,
-                     "delta": compare_rate_limits(before, after),
-                     "note": ("Account-wide overlapping batch window; "
-                              "never sum individual workers' rate limit deltas.")}
-            copy_json(args, args.output_dir + "/batch_quota.json", quota, tempdir)
-            copy_json(args, args.output_dir + "/batch_worker_results.json",
-                      {"episodes": worker_results}, tempdir)
+        if args.retry_incomplete:
+            if selected:
+                state = retry_info(args, prepare=True)
+            selected = [tuple(e) for e in state["pending"]]
+            worker_results = state["workers"]
+        else:
+            reserve_output_directory(args)
+            copy_json(args, args.output_dir + "/batch_plan.json", plan, tempdir)
+        quota = {}
+        if selected:
+            copy_json(args, args.output_dir + "/run_status.json",
+                      {"agent_path": "codex_batch_v1", "success": False,
+                       "status": "in_progress", "official_submission": False}, tempdir)
+            before = read_rate_limits(args.codex_bin)
+            try:
+                worker_results.update(run_batch(args, selected, tempdir))
+            finally:
+                after = read_rate_limits(args.codex_bin)
+                quota = {"before": before, "after": after,
+                         "delta": compare_rate_limits(before, after),
+                         "note": ("Account-wide overlapping batch window; "
+                                  "never sum individual workers' rate limit deltas.")}
+                copy_json(args, args.output_dir + "/batch_quota.json", quota, tempdir)
+                copy_json(args, args.output_dir + "/batch_worker_results.json",
+                          {"episodes": worker_results}, tempdir)
+        elif args.retry_incomplete:
+            copy_json(args, args.output_dir + "/batch_worker_results.json", {"episodes": worker_results}, tempdir)
 
         summary = None
         try:
@@ -363,7 +466,7 @@ def main(argv=None):
             print("ERROR: batch aggregation failed:", error, file=sys.stderr)
         archive = None
         if not args.no_auto_archive:
-            archive_frames = (("all" if len(selected) == 1 else "critical")
+            archive_frames = (("all" if sum(map(len, planned_splits(plan).values())) == 1 else "critical")
                               if args.archive_frames == "auto" else args.archive_frames)
             archive_args = argparse.Namespace(
                 docker_bin=args.docker_bin, container=args.container,
@@ -382,7 +485,7 @@ def main(argv=None):
                   summary["episode_count"], "valid action exports")
             print("Codex total tokens:", summary["tokens"]["total_tokens"],
                   "| status:", summary["tokens"]["status"])
-        for line in format_quota_summary(quota):
+        for line in format_quota_summary(quota) if quota else ():
             print(line)
         return 0 if summary and summary["success"] and (
             args.no_auto_archive or archive) else 2

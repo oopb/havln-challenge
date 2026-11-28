@@ -1,6 +1,7 @@
 """Rolling grid indexed [forward, right]. World height is positive up."""
 import numpy as np
 
+from .height_evidence import HeightEvidence
 from .odometry import foreground_mask, transform
 from .traversability import corridor
 
@@ -80,7 +81,7 @@ def rasterize_patches(points, height, kind, ground, upper, normal, cell):
 
 
 class RollingGrid:
-    def __init__(self, size, cell, ttl):
+    def __init__(self, size, cell, ttl, *, height_bands=False):
         self.cell, self.ttl = cell, ttl
         self.n = int(round(size/cell))
         self.origin = np.full(2,-(self.n//2),int)  # world cell at array [0,0], in x,z order
@@ -94,6 +95,7 @@ class RollingGrid:
         self.hits = np.zeros(shape,'uint8')
         self.suspect = np.zeros(shape,bool)
         self.visited = np.zeros(shape,bool)
+        self.bands = HeightEvidence(self.n) if height_bands else None
 
     def indices(self, xz):
         return np.floor(np.asarray(xz)/self.cell).astype(int)-self.origin
@@ -103,22 +105,25 @@ class RollingGrid:
         if np.max(abs(delta)) < self.n//5:
             return
         self.origin += delta
-        for layer, fill in ((self.odds,0),(self.hit_height,0),(self.ground,0),(self.confidence,0),(self.seen,-np.inf),
-                            (self.dynamic,-np.inf),(self.hits,0),(self.suspect,False),(self.visited,False)):
+        layers = [(self.odds,0),(self.hit_height,0),(self.ground,0),(self.confidence,0),(self.seen,-np.inf),
+                            (self.dynamic,-np.inf),(self.hits,0),(self.suspect,False),(self.visited,False)]
+        if self.bands is not None:
+            layers.extend(((self.bands.votes,0),(self.bands.points,0),(self.bands.bounds,0),(self.bands.missed,False),(self.bands.pending_ground,np.nan)))
+        for layer, fill in layers:
             layer[:] = np.roll(layer,(-delta[1],-delta[0]),axis=(0,1))
             for axis,shift in enumerate(delta[::-1]):
                 if shift:
                     layer.swapaxes(0,axis)[slice(-shift,None) if shift>0 else slice(None,-shift)] = fill
 
-    def traversed_cells(self, start, end, radius, floor, ceiling):
+    def traversed_cells(self, start, end, radius, floor, ceiling, *, visit_only=False):
         delta = end-start
         length = np.linalg.norm(delta)
         samples = np.linspace(start,end,int(np.ceil(2*length/self.cell))+1)
         x,z = self.indices(samples).T
         inside = (x>=0)&(z>=0)&(x<self.n)&(z<self.n)
         self.visited[z[inside],x[inside]] = True
-        if length < self.cell:
-            return (), ()
+        if visit_only or length < self.cell:
+            return np.empty(0,int), np.empty(0,int)
         lo,hi = self.indices([np.minimum(start,end)-radius,np.maximum(start,end)+radius])
         lo,hi = np.maximum(lo,0),np.minimum(hi,self.n-1)
         z,x = np.mgrid[lo[1]:hi[1]+1,lo[0]:hi[0]+1]
@@ -212,6 +217,8 @@ class RollingGrid:
         moving[z[obstacle & changed],x[obstacle & changed]] = True
         prior_occupied = self.odds>=.8
         prior_free = (self.odds<=-.6)&(self.confidence>0)
+        if self.bands is not None:
+            floor = self.bands.confirmed_floor(self.ground,self.confidence,support_height)
         self.ground[floor] = support_height[floor]
         self.confidence[floor] = np.minimum(255,self.confidence[floor].astype(int)+1)
         self.seen[floor] = stamp
@@ -251,6 +258,17 @@ class RollingGrid:
         # until fresh rays verify clearance, including after dynamic expiry.
         self.odds[fixed & (self.odds < 0)] = 0.
         self.odds[fixed & ~held & (self.hits>=2)] += .9
+        band_votes = None
+        if self.bands is not None:
+            sweep = None
+            if traversed:
+                start,_ = body_pose(previous[1],cam)
+                lower = -previous[1][1,3]
+                self.traversed_cells(start,center,cam.robot_radius,lower,lower+cam.robot_height,visit_only=True)
+                sweep = start,center,max(lower,nominal),min(lower,nominal)+cam.robot_height
+            static = obstacle & ~held[z.clip(0,self.n-1),x.clip(0,self.n-1)]
+            band_votes = self.bands.update(self,frame,pose,cam,pts[static],z[static],x[static],rel[static],
+                                           upper,held,sweep)
         # Inverse ray model: ground support plus measured free rays at several
         # body elevations. A high ray over a table/rail cannot erase the cell.
         free = np.zeros_like(floor)
@@ -271,6 +289,8 @@ class RollingGrid:
                 optical = transform(probe,inverse)
                 u,v,visible = frame.pixels(optical)
                 clear[old_hit] &= visible & (frame.ray_depth[v,u]>optical[:,2]+.025)
+            if band_votes is not None:
+                clear &= (band_votes[rz,rx] == 0) & ~np.isfinite(self.bands.pending_ground[rz,rx])
             cz,cx = rz[clear],rx[clear]
             free[cz,cx] = True
             self.seen[cz,cx] = stamp
@@ -279,7 +299,7 @@ class RollingGrid:
             self.hits[cz,cx] = np.where(self.odds[cz,cx]>.65,self.hits[cz,cx],0)
         # One vote per cell per observation, with visibility at the old
         # endpoint reducing positive evidence only. It cannot certify free.
-        if traversed:
+        if traversed and self.bands is None:
             start,_ = body_pose(previous[1],cam)
             base = -previous[1][1,3]
             crossed = self.traversed_cells(start,center,cam.robot_radius,
@@ -287,6 +307,13 @@ class RollingGrid:
             cleared_by_depth[crossed] = True
         retired = cleared_by_depth & ~fixed & ~free & (self.odds>0)
         self.odds[retired] = np.maximum(0,self.odds[retired]-.65)
+        if band_votes is not None:
+            # Collapsing static heights must never certify unseen floor as free.
+            remaining = band_votes > 0
+            retired |= prior_occupied & ~remaining & ~fixed & ~free
+            self.odds[~remaining & (self.odds > 0)] = 0.
+            self.odds[remaining] = band_votes[remaining] / 20.
+            self.odds[np.isfinite(self.bands.pending_ground) & (self.odds < 0)] = 0.
         self.odds[free] -= .65
         compared = (prior_occupied|prior_free)&(free|retired|(fixed & ~held))
         conflict = (prior_occupied & (free|retired))|(prior_free & fixed & ~held)
@@ -322,8 +349,8 @@ class RollingGrid:
             hazard.swapaxes(0,axis)[1:] |= edge
         return hazard
 
-    def corridor(self, labels, center, forward, radius, limit, step=.25, margin=.02):
-        return corridor(self,labels,center,forward,radius,limit,step,margin)
+    def corridor(self, labels, center, forward, radius, limit, step=.25, margin=.02, *, edges=None):
+        return corridor(self,labels,center,forward,radius,limit,step,margin,edges=edges)
 
     def terrain(self, center, forward, radius, limit, current_floor, max_step, evidence=None):
         levels, distances = [], []

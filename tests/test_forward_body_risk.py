@@ -114,6 +114,26 @@ class ForwardBodyRiskTests(unittest.TestCase):
         self.assertFalse(partial.low_view_covers_step("left"))
         self.assertTrue(partial.low_view_covers_step("right"))
 
+    def test_inspection_requires_low_rays_on_the_indicated_swept_base(self):
+        cam = camera()
+        far = np.full((cam.height, cam.width), .4)
+        level = Geometry(observed(far), cam, 0)
+        prompt = level.sweep_base_inspection("left", None)
+        pitch = -prompt["look_down_from_level"] * cam.tilt_angle
+        low = Geometry(observed(far, pitch), cam, 0)
+        metres = low.depth.copy()
+        metres[:, :cam.width//2] = np.nan
+        self.assertEqual(level.sweep_base_inspection("left", (pitch, metres))["action"],
+                         "inspect_from_new_position")
+        self.assertIsNone(level.sweep_base_inspection("right", (pitch, metres)))
+        self.assertIsNotNone(level.sweep_base_inspection("center", (pitch, low.depth), support=True))
+        # A return on the floor supports the tread check, a return beyond it does not.
+        pitch = -75
+        low = Geometry(observed(far, pitch), cam, 0)
+        floor = -cam.camera_height / low.ray_height
+        self.assertIsNone(level.sweep_base_inspection("center", (pitch, floor), support=True))
+        self.assertIsNotNone(level.sweep_base_inspection("center", (pitch, floor * 1.5), support=True))
+
     def test_low_depth_distinguishes_parallel_wall_from_inward_flank(self):
         cam = camera()
         open_depth = np.full((cam.height, cam.width), 0.4)

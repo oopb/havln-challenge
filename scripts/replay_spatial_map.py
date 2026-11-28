@@ -66,6 +66,18 @@ def compare_saved_truth(trace, steps, records):
                 aligned_samples=len(estimated))
 
 
+def capture_times(trace, paths):
+    archive = trace/"spatial.jsonl"
+    if archive.is_file():
+        with archive.open() as source:
+            stamps = {r["observation_id"]:r.get("captured_at_s") for r in map(json.loads,source)}
+        times = [stamps.get(p.stem) for p in paths]
+        if (all(isinstance(t,(float,int)) and np.isfinite(t) for t in times)
+                and all(a<=b for a,b in zip(times,times[1:]))):
+            return times, "archived_capture_time"
+    return list(range(len(paths))), "1s_per_observation"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("trace",type=Path)
@@ -83,23 +95,22 @@ def main():
         src = args.trace/name
         if src.exists():
             (dest/name).symlink_to(os.path.relpath(src.resolve(),dest.resolve()))
-    paths = sorted((args.trace/"observations").glob("obs_*.npz"))
+    paths = sorted((args.trace/"observations").glob("obs_*.npz"))[:args.limit]
+    times_s, clock = capture_times(args.trace,paths)
     steps = [json.loads(s) for s in (args.trace/"steps.jsonl").read_text().splitlines()]
     actions = {Path(s['post_file']).stem:s["action"] for s in steps if s.get('post_file')}
     counts, times, errors = collections.Counter(), [], []
     records = {}
     stalled = revisits = spinning = 0
     with (dest/"spatial.jsonl").open("x") as f:
-        for pos,path in enumerate(paths[:args.limit]):
+        for pos,path in enumerate(paths):
             index = int(path.stem[4:])
             if index!=pos:
                 raise ValueError("missing canonical RGB-D: "+str(pos))
             with np.load(path,allow_pickle=False) as frame:
-                # Old NPZs lack capture timestamps. One second per observation
-                # is a replay clock only and must not be used to measure speed.
-                row = mapper.update(frame['rgb'],frame['depth'],index,float(index))
+                row = mapper.update(frame['rgb'],frame['depth'],index,float(times_s[pos]))
             action = actions.get(path.stem)
-            f.write(json.dumps(dict(row,action=action,replay_clock="1s_per_observation"),allow_nan=False)+'\n')
+            f.write(json.dumps(dict(row,action=action,replay_clock=clock),allow_nan=False)+'\n')
             records[path.stem] = {k:row[k] for k in ("body","moved_m","stationary")}
             counts[row['quality']]+=1
             times.append(row['update_ms'])

@@ -183,6 +183,17 @@ class Geometry:
         changed |= ~np.isclose(before.depth,after.depth,rtol=0.,atol=0.,equal_nan=True)
         return changed.any() and self.person_pass_risk([0.,0.,1.,1.],changed=changed)
 
+    @staticmethod
+    def unchanged_box(before, after, box):
+        """Compare the normalized box separately at RGB and Depth resolution."""
+        left, top, right, bottom = box
+        for a, b in ((before.rgb, after.rgb), (before.depth, after.depth)):
+            h, w = a.shape[:2]
+            region = np.s_[int(top*h):math.ceil(bottom*h), int(left*w):math.ceil(right*w)]
+            if not np.array_equal(a[region], b[region], equal_nan=True):
+                return False
+        return True
+
     def diagnose(self, angle, limit, obstacles=None):
         cam = self.camera
         radius = cam.robot_radius + self.margin
@@ -462,6 +473,16 @@ class Geometry:
                 return region
         return None
 
+    def drift_flank_evidence(self, lateral, low_view):
+        """Check the flank opposite a measured lateral deflection."""
+        side = "left_edge" if lateral > 0 else "right_edge"
+        if self._missing_at_range(side, self.camera.forward_step, low_view):
+            return dict(region=side, evidence="missing_depth")
+        for patch in (self.forward_body_risk() or {}).get("affected_regions", []):
+            if patch["region"] == side and "swept_clearance_m" in patch:
+                return dict(region=side, swept_clearance_m=patch["swept_clearance_m"])
+        return None
+
     def _missing_at_range(self, region, z, low_view):
         cam = self.camera
         rows, cols = np.nonzero(~self.valid & (self.ray_forward > 0))
@@ -508,6 +529,50 @@ class Geometry:
         width = max(2, cam.width // 64)
         return bool(columns.size >= width and np.any(
             np.convolve(columns.astype(int), np.ones(width, dtype=int), mode="valid") == width))
+
+    def sweep_base_inspection(self, side, low_view, *, support=False):
+        """Check representative low points in the new sweep, including its rounded nose."""
+        cam = self.camera
+        offsets = {"left": (-.85, -.5), "right": (.5, .85), "center": (-.25, 0., .25),
+                   "both_sides": (-.85, -.5, .5, .85)}[side]
+        x = np.asarray(offsets) * cam.robot_radius
+        # At each lateral offset the leading edge of the body advances by one step.
+        nose = np.sqrt(cam.robot_radius**2 - x**2)
+        z = (nose[:, None] + cam.forward_step * np.array([.25, .5, 1.])).ravel()
+        x = np.repeat(x, 3)
+        dx, dz = x - cam.camera_x, z - cam.camera_z
+        dy = (0. if support else cam.max_step_height + .03) - cam.camera_height
+        seen = np.zeros(z.size, dtype=bool)
+        views = [(self.pitch_deg, self.depth)]
+        if low_view is not None and self.pitch_deg == 0:
+            views.append(low_view)
+        for pitch, depth in views:
+            angle = math.radians(pitch)
+            cs, sn = math.cos(angle), math.sin(angle)
+            axial = dz * cs + dy * sn
+            idx = np.flatnonzero(axial > 0)
+            u = np.rint((cam.width-1)/2 + self.fx * dx[idx]/axial[idx]).astype(int)
+            v = np.rint((cam.height-1)/2 - self.fx * (dy*cs - dz[idx]*sn)/axial[idx]).astype(int)
+            inside = (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
+            idx = idx[inside]
+            measured = depth[v[inside], u[inside]]
+            measured = np.where(measured < cam.max_depth, measured, np.nan)
+            if support:
+                # A distant return through a drop is not support under the body.
+                delta = np.abs(measured / axial[idx] - 1.)
+                seen[idx] |= ((delta * abs(dy) <= cam.max_step_height)
+                              & (delta * np.hypot(dx[idx], dz[idx]) <= cam.robot_radius / 2))
+            else:
+                seen[idx] |= np.isfinite(measured) & (measured >= axial[idx])
+        if seen.all():
+            return None
+        region = ("tread_" if support else "lower_") + side
+        down = np.degrees(np.arctan2(-dy, dz[~seen])).max()
+        half_fov = math.degrees(math.atan((cam.height-1) / (2*self.fx)))
+        clicks = max(0, math.ceil((down - half_fov) / cam.tilt_angle))
+        if clicks and (low_view is None or -low_view[0] < clicks * cam.tilt_angle):
+            return dict(region=region, action="inspect_low_rgbd", look_down_from_level=clicks)
+        return dict(region=region, action="inspect_from_new_position")
 
     def low_view_covers_step(self, flank=None):
         """Do measured rays reach below the level view across the next footprint?"""

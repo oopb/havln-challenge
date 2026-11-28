@@ -12,14 +12,14 @@ from zipfile import ZipFile
 
 import numpy as np
 
-from havln_agent.codex_batch import select_ids, aggregate
+from havln_agent.codex_batch import select_ids, aggregate, prepare_worker_retry, retry_state
 from havln_agent.replay_server import ReplaySource, EpisodeReplay
 from scripts.pack_agent_diagnostics import pack
 from scripts.run_codex_batch import (build_child_command, main, run_batch)
 
 
 class CodexBatchTests(unittest.TestCase):
-    def test_empty_handshake_failure_is_retried_only_after_first_wave(self):
+    def test_handshake_failure_requeues_once_behind_waiting_work(self):
         from scripts.run_codex_episode import MCP_STARTUP_RETRY, startup_failed_before_session
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -44,13 +44,96 @@ class CodexBatchTests(unittest.TestCase):
                     return self.code
             args = SimpleNamespace(gpu_ids=[0], batch=1, docker_bin="docker", container="test", output_dir="/tmp/run")
             with patch("scripts.run_codex_batch.build_child_command", side_effect=lambda a,s,i,g:[str(i)]), \
-                 patch("scripts.run_codex_batch.subprocess.Popen", Process), patch("scripts.run_codex_batch.subprocess.run"):
+                 patch("scripts.run_codex_batch.subprocess.Popen", Process), patch("scripts.run_codex_batch.subprocess.run"), \
+                 patch("scripts.run_codex_batch._docker", return_value=SimpleNamespace(stdout='{"reason":"valid_export"}')):
                 results = run_batch(args, [("test",1),("test",2)], work)
             self.assertEqual(calls, [["1"], ["2"], ["1","--startup-retry"]])
             self.assertEqual(results["1"]["returncode"], 0)
             self.assertEqual(results["1"]["first_attempt"]["returncode"], MCP_STARTUP_RETRY)
             self.assertNotIn("first_attempt", results["2"])
 
+    def test_runtime_failures_requeue_once_but_completed_and_exhausted_stay_in_place(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            self._write(root/"batch_plan.json", dict(architecture="codex_batch_v1", phase="phase1",
+                        selected_ids_by_split={"val_seen":[1,2,3,4,5]}, max_steps=3))
+            def trace(i):
+                return root/"traces"/f"val_seen-{i}"
+            for i, reason, n in ((1,"session_ended_without_stop",0), (2,"session_ended_without_stop",3),
+                                 (3,"codex_stop",1), (5,"action_budget_exhausted",3)):
+                self._write(trace(i)/"summary.json", dict(steps=n, stop_reason=reason, completed=i==3))
+            self._write(trace(3)/"result.json", dict(row=dict(episode_id="3",actions=["STOP"])))
+            trace(4).mkdir()
+            # The supervisor died before writing a summary, after the last real step.
+            (trace(4)/"steps.jsonl").write_text(''.join(
+                json.dumps(dict(step=i, action="MOVE_FORWARD"))+"\n" for i in range(3)))
+            self._write(trace(1)/"codex/run_status.json", dict(codex_exit_code=1))
+            before = retry_state(root)
+            self.assertEqual(before["pending"], [("val_seen",1)])
+            self.assertEqual(before["exhausted"], [("val_seen",i) for i in (2,4,5)])
+            calls = []
+            class Worker:
+                def __init__(self, cmd, **kwargs):
+                    calls.append(cmd)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    pass
+                def wait(self):
+                    return 2
+            def container(args, cmd, **kwargs):
+                result = prepare_worker_retry(root, *cmd[-2:])
+                return SimpleNamespace(stdout=json.dumps(result))
+            args = SimpleNamespace(gpu_ids=[0], batch=1, docker_bin="docker", container="test", output_dir=work)
+            with patch("scripts.run_codex_batch.build_child_command", side_effect=lambda a,s,i,g:[str(i)]), \
+                 patch("scripts.run_codex_batch.subprocess.Popen", Worker), patch("scripts.run_codex_batch.subprocess.run"), \
+                 patch("scripts.run_codex_batch._docker", side_effect=container):
+                results = run_batch(args, [("val_seen",i) for i in range(1,6)], work)
+            self.assertEqual(calls, [["1"],["2"],["3"],["4"],["5"],["1","--startup-retry"]])
+            first = results["1"]["first_attempt"]
+            self.assertEqual(first["retry_reason"], "incomplete")
+            self.assertTrue((root/first["prior_trace"]/"codex/run_status.json").exists())
+            self.assertFalse(trace(1).exists())
+            self.assertEqual(results["2"]["retry_reason"], "step_budget_exhausted")
+            self.assertEqual(results["3"]["retry_reason"], "valid_export")
+            self.assertTrue((trace(4)/"steps.jsonl").exists())
+            self.assertTrue((trace(5)/"summary.json").exists())
+
+    def test_two_startup_retries_run_alongside_an_unfinished_episode(self):
+        from scripts.run_codex_episode import MCP_STARTUP_RETRY
+
+        # All three workers must be live together. Serial retries or a first-wave
+        # barrier leave the ordinary episode waiting for workers that never start.
+        together = threading.Barrier(3, timeout=5)
+        calls = []
+        class Process:
+            def __init__(self, command, **kwargs):
+                self.split, self.ident = command[:2]
+                self.retry = "--startup-retry" in command
+                calls.append(command)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def wait(self):
+                if self.ident == "1" and not self.retry:
+                    return MCP_STARTUP_RETRY
+                together.wait()
+                return MCP_STARTUP_RETRY if self.split == "val_unseen" else 0
+
+        episodes = [("val_seen", 1), ("val_unseen", 1), ("val_seen", 2)]
+        args = SimpleNamespace(gpu_ids=[0], batch=3, docker_bin="docker", container="test", output_dir="/tmp/run")
+        with tempfile.TemporaryDirectory() as work, \
+             patch("scripts.run_codex_batch.build_child_command", side_effect=lambda a,s,i,g:[s,str(i)]), \
+             patch("scripts.run_codex_batch.subprocess.Popen", Process), patch("scripts.run_codex_batch.subprocess.run"):
+            results = run_batch(args, episodes, work)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(results["val_seen-2"]["returncode"], 0)
+        self.assertEqual(results["val_seen-1"]["returncode"], 0)
+        self.assertEqual(results["val_unseen-1"]["returncode"], MCP_STARTUP_RETRY)
+        for key in ("val_seen-1", "val_unseen-1"):
+            self.assertEqual(results[key]["first_attempt"]["returncode"], MCP_STARTUP_RETRY)
+            self.assertEqual(results[key]["log_file"], f"worker-{key}-retry.log")
 
     def test_original_ids_are_unique_deterministic_and_bounds_checked(self):
         ids = list(range(1, 3409))
@@ -146,8 +229,10 @@ class CodexBatchTests(unittest.TestCase):
             def save(args, destination, payload, tempdir):
                 self._write(root / Path(destination).name, payload)
 
-            def summarize(*args, **kwargs):
-                return SimpleNamespace(stdout=json.dumps(aggregate(root)))
+            def summarize(args, cmd, **kwargs):
+                report = (prepare_worker_retry(root, *cmd[-2:]) if "--prepare-worker-retry" in cmd
+                          else aggregate(root))
+                return SimpleNamespace(stdout=json.dumps(report))
 
             with patch("scripts.run_codex_batch.preflight"), \
                  patch("scripts.run_codex_batch.discover_ids", side_effect=lambda args, split:
@@ -269,6 +354,83 @@ class CodexBatchTests(unittest.TestCase):
             self.assertIsNone(plan["episode_start"])
             self.assertEqual(plan["episode_limit"], 2)
             archive.assert_not_called()
+
+    def test_resume_original_plan_after_interrupt_and_repeat_without_model_calls(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            plan = dict(architecture="codex_batch_v1", phase="phase1", model="saved-model",
+                        reasoning_effort="low", max_steps=200, selection_seed=88, spatial_mode="active",
+                        batch_per_gpu=50, gpu_ids=[0], auto_archive=False,
+                        selected_ids_by_split={"val_seen":[9], "val_unseen":[9,10]})
+            self._write(root/"batch_plan.json", plan)
+            def write_result(name, actions):
+                path = root/"traces"/name
+                self._write(path/"result.json", {"row":{"episode_id":name.split("-")[1], "actions":actions}})
+                self._write(path/"summary.json", {"completed":True})
+                self._write(path/"codex/run_status.json", {"codex_exit_code":0})
+            write_result("val_seen-9", ["STOP"])
+            first = root/"traces/val_seen-9/result.json"
+            timestamp = first.stat().st_mtime_ns
+            # A malformed export alongside a "completed" summary is still pending.
+            write_result("val_unseen-9", ["MOVE_FORWARD"])
+            old = root/"traces/val_unseen-9"
+            self._write(old/"codex/codex_usage.json", {"tokens":{"total_tokens":17, "status":"partial"}})
+            self._write(root/"startup-attempts/val_unseen-9/codex/run_status.json", {"codex_exit_code":1})
+            (root/"worker-val_unseen-9.log").write_text("timeout")
+            self._write(root/"batch_quota.json", {"initial":True})
+            self._write(root/"batch_worker_results.json", {"episodes":{"val_unseen-9":{"returncode":2}}})
+            args = ["--retry-incomplete", "--output-dir", work]
+            def container(args, command, **unused):
+                result = (retry_state(root,"--prepare-retry" in command) if command[-1].endswith("-retry")
+                          else aggregate(root))
+                return SimpleNamespace(stdout=json.dumps(result))
+            def finish(args, selected, tempdir):
+                self.assertEqual(selected, [("val_unseen",10)])
+                self.assertTrue(args.mixed_plan)
+                self.assertEqual((args.model,args.seed,args.spatial_mode,args.max_steps,args.batch),
+                                 ("saved-model",88,"active",200,50))
+                write_result("val_unseen-10", ["STOP"])
+                return {"val_unseen-10":{"returncode":0}}
+            with patch("scripts.run_codex_batch._docker", side_effect=container), \
+                 patch("scripts.run_codex_batch.discover_ids", side_effect=AssertionError("resampled")), \
+                 patch("scripts.run_codex_batch.preflight"), \
+                 patch("scripts.run_codex_batch.copy_json", side_effect=lambda a,p,d,t:self._write(Path(p),d)), \
+                 patch("scripts.run_codex_batch.read_rate_limits", return_value={}), \
+                 patch("scripts.run_codex_batch.run_batch", side_effect=finish) as run:
+                self.assertEqual(main(args + ["--preflight"]), 0)
+                with self.assertRaises(SystemExit):
+                    main(args + ["--model","wrong"])
+                self.assertFalse((root/"retry-attempts").exists())
+                self.assertEqual(retry_state(root)["pending"], [("val_unseen",9),("val_unseen",10)])
+                # First attempt completes one episode and the host dies before writing worker results.
+                retry_state(root, True)
+                write_result("val_unseen-9", ["STOP"])
+                self._write(old/"codex/codex_usage.json", {"tokens":{"total_tokens":23,"status":"partial"}})
+                self.assertEqual(main(args), 0)
+                self.assertEqual(main(args), 0)
+                run.assert_called_once()
+            report = json.loads((root/"batch_status.json").read_text())
+            self.assertEqual((report["completed_episodes"],report["episode_count"]), (3,3))
+            self.assertEqual(report["tokens"]["total_tokens"], 40)
+            self.assertEqual(report["tokens"]["status"], "partial")
+            self.assertEqual(first.stat().st_mtime_ns,timestamp)
+            self.assertEqual(json.loads((root/"batch_plan.json").read_text()),plan)
+            backup = next((root/"retry-attempts").glob("prior-*/worker-val_unseen-9.log")).parent
+            self.assertEqual((backup/"worker-val_unseen-9.log").read_text(),"timeout")
+            self.assertTrue((backup/"startup-attempts/val_unseen-9/codex/run_status.json").exists())
+            self.assertTrue((backup/"traces/val_unseen-9/result.json").exists())
+            self.assertEqual(json.loads((backup/"batch_quota.json").read_text()),{"initial":True})
+
+    def test_simultaneous_resume_rejected_before_touching_output(self):
+        with tempfile.TemporaryDirectory() as work:
+            args = ["--retry-incomplete", "--output-dir", work]
+            def try_again(*unused):
+                with self.assertRaises(SystemExit):
+                    main(args)
+                return 0
+            with patch("scripts.run_codex_batch.execute_batch", side_effect=try_again) as execute:
+                self.assertEqual(main(args),0)
+                execute.assert_called_once()
 
     def test_zip_dedup_and_replay_resolve_all_original_observation_ids(self):
         with tempfile.TemporaryDirectory() as work:

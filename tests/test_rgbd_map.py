@@ -56,6 +56,92 @@ class GeometryTests(unittest.TestCase):
             self.assertLess(min(abs(world[1]-CAM.camera_height),abs(world[2]-3.1)),1e-4)
             np.testing.assert_allclose(body_pose(M,CAM)[0],[0,0],atol=1e-6)
 
+    def test_independent_heights_ignore_occlusion_and_roll_together(self):
+        from havln_agent.rgbd_map.odometry import DepthFrame
+        g = RollingGrid(10,.05,3,height_bands=True)
+        cam = CAM
+        heights = np.array([.35, .95])
+        points = np.column_stack(([.02,.02],cam.camera_height-heights,[2.02,2.02]))
+        x,z = g.indices(points[:,[0,2]]).T
+        upper = np.full_like(g.ground, -np.inf)
+        held = np.zeros_like(g.visited)
+        empty = DepthFrame(np.zeros((cam.height,cam.width)),cam,.2,5.)
+        def update(frame, mask):
+            return g.bands.update(g,frame,pose(),cam,points[mask],z[mask],x[mask],heights[mask],upper,held,None)
+        update(empty,[0,1])
+        update(empty,[0,1])
+        iz,ix = z[0],x[0]
+        self.assertEqual(sum(g.bands.votes[iz,ix]>=16),2)
+        depth = empty.depth.copy()
+        u,v,_ = empty.pixels(points)
+        depth[v[1]-2:v[1]+3,u[1]-2:u[1]+3] = .35  # A measured 3.5m return behind the upper endpoint.
+        see_through = DepthFrame(depth,cam,.2,5.)
+        update(see_through,[])
+        self.assertEqual(sum(g.bands.votes[iz,ix]>=16),2)
+        update(see_through,[])
+        self.assertEqual(sum(g.bands.votes[iz,ix]>=16),1)
+        self.assertTrue(g.bands.votes[iz,ix,0])
+        g.roll([2.1,1.])
+        ix,iz = g.indices(points[0,[0,2]])
+        self.assertTrue(g.bands.votes[iz,ix,0])
+        np.testing.assert_allclose(g.bands.points[iz,ix,0],points[0])
+        g.roll([30,30])
+        self.assertFalse(g.bands.votes.any() or g.bands.missed.any())
+
+    def test_new_floor_requires_corroboration(self):
+        g = RollingGrid(10,.05,3,height_bands=True)
+        g.confidence[5,5] = 20
+        sample = np.full_like(g.ground,np.inf)
+        sample[5,5] = -.18
+        self.assertFalse(g.bands.confirmed_floor(g.ground,g.confidence,sample)[5,5])
+        self.assertEqual(g.ground[5,5],0.)
+        self.assertEqual(g.confidence[5,5],1)
+        self.assertTrue(g.bands.confirmed_floor(g.ground,g.confidence,sample)[5,5])
+
+    def test_only_historical_extent_can_narrow_a_contact_and_never_certify_free(self):
+        g = RollingGrid(10,.05,3,height_bands=True)
+        g.current_hits = np.zeros_like(g.visited)
+        ix,iz = g.indices([.13,.27])
+        g.bands.votes[iz,ix,0] = 19
+        g.bands.bounds[iz,ix,0] = [.147,.29,.148,.291]
+        labels = np.ones_like(g.hits)
+        labels[iz,ix] = 2
+        center,heading = np.array([.015,0.]),np.array([0.,1.])
+        def query():
+            return g.corridor(labels,center,heading,.1,.5,edges=np.zeros_like(g.visited))
+        historical = query()
+        self.assertEqual(historical['step_state'],'UNKNOWN')
+        g.current_hits[iz,ix] = True
+        self.assertEqual(query()['step_state'],'BLOCKED')
+
+    def test_passive_segment_requires_level_and_never_bridges_a_gap(self):
+        from havln_agent.rgbd_map.submap import PassiveSubmap
+        from havln_agent.replay_server import EpisodeReplay
+        sub = PassiveSubmap(CFG)
+        frames = [RGBDFrame(*room(pose(z=.1*i)),CAM,.2,5,i) for i in range(6)]
+        for f in frames:
+            f.floor_pitch = f.floor_distance = None
+        relative = pose(z=-.1)
+        first = sub.update(frames[0],frames[1],relative,CAM,1.)
+        self.assertNotIn("raster",first)
+        frames[2].floor_pitch, frames[2].floor_distance = 0., CAM.camera_height+.15
+        self.assertNotIn("raster",sub.update(frames[1],frames[2],relative,CAM,2.))
+        frames[3].floor_pitch, frames[3].floor_distance = 0., CAM.camera_height+.15
+        known = sub.update(frames[2],frames[3],relative,CAM,3.)
+        self.assertTrue(known["checkpoint"])
+        later = sub.update(frames[3],frames[4],relative,CAM,4.)
+        replay = EpisodeReplay.__new__(EpisodeReplay)
+        replay.spatial = {"obs_000003":{"local_submap":known},"obs_000004":{"local_submap":later}}
+        before = replay._bev_labels('obs_000003',local=True).copy()
+        np.testing.assert_array_equal(replay._bev_labels('obs_000004',local=True),sub.raster)
+        self.assertTrue(replay.frame('obs_000003','bev_local').startswith(b'\x89PNG'))
+        np.testing.assert_array_equal(before,replay._bev_labels('obs_000003',local=True))
+        self.assertIsNone(sub.update(frames[4],frames[5],None,CAM,5.))
+        self.assertIsNone(sub.grid)
+        fresh = sub.update(frames[4],frames[5],relative,CAM,6.)
+        self.assertEqual(fresh['segment_start'],4)
+        self.assertNotIn('raster',fresh)
+
     def test_roll_no_wrap_and_unknown(self):
         g=RollingGrid(10,.05,3.)
         x,z=g.indices([-.12,1.13])
@@ -419,18 +505,21 @@ class OdometryTests(unittest.TestCase):
             self.assertEqual(stats["registration_device"], "CPU:0")
             self.assertEqual(vo.gpu_failure["detail"], message)
             self.assertEqual(vo.gpu_failure["first_frame"], 1)
-            self.assertIsNone(vo.match(a,b)[0])
-            self.assertEqual(sum(str(c.args[-1])=="CPU:0" for c in register.call_args_list), 1)
+            self.assertIsNotNone(vo.match(a,b,flow=True)[0])
+            self.assertEqual([str(c.args[-1]) for c in register.call_args_list],
+                             ["CUDA:0", "CPU:0", "CPU:0"])
 
         b.index += 1
-        with patch.object(vo,"_hybrid",side_effect=[RuntimeError(message),pose(z=2)]):
+        vo.gpu_retry_after = 0.  # cooldown elapsed
+        with patch.object(vo,"_hybrid",side_effect=[RuntimeError("CUDA: unknown error"),pose(z=2)]):
             motion, stats = vo.match(a,b)
             self.assertIsNone(motion)
             self.assertEqual(stats["reason"], "hybrid_verification_failed")
         b.index += 1
+        vo.gpu_retry_after = 0.
         with patch.object(vo,"_hybrid",side_effect=RuntimeError("unsupported tensor dtype")) as register:
             self.assertIsNone(vo.match(a,b)[0])
-            self.assertEqual(register.call_count,1)
+            self.assertEqual([str(c.args[-1]) for c in register.call_args_list], ["CUDA:0"])
 
     def test_full_turn_registers_same_wall(self):
         reliable = 0

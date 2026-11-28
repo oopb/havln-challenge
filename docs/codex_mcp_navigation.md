@@ -69,6 +69,12 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   When the map cannot register the step to the episode origin, active mode
   can still register the adjacent level RGB-D pair. A verified slide or short
   forward stops the batch and is logged with `motion_source=adjacent_rgbd`.
+  During tracking loss, `motion_hint.last_local_motion_m` gives the forward and right
+  components in the previous attempted step’s frame. A localized failed advance can
+  yield `REVIEW_STALLED_SWEEP` once when the fresh view or map still flags risk and
+  the proposed step overlaps the failed sweep. The receipt includes the refreshed RGB-D.
+  At a mapped height edge, `step_inspection` can identify missing tread evidence.
+  `look_down_from_level` counts LOOK_DOWN actions from level for one observation.
   The relative measurement never enters the map or revisit history.
   A reliable map warning can identify the side of the first contacted cells.
   `mapped_clearance_margin` is a visual advisory when a measured cell crosses
@@ -391,10 +397,25 @@ slot takes the next episode. Its wall-time budget starts when Codex launches.
 `batch_plan.json` records requested and effective per-GPU concurrency.
 
 Use `--preflight` to verify Codex login, Docker, dataset IDs and selected
-samples without starting model inference or creating output. Every run must
-use a **fresh** output directory; existing batches are never silently
-overwritten. Failed individual episodes do not prevent the other selected
-episodes from running. Partial batches remain marked non-official.
+samples without starting model inference or creating output. A new batch requires
+a fresh output directory. To finish an existing batch, point the same runner
+at its original directory and use the saved plan:
+
+```bash
+python scripts/run_codex_batch.py --retry-incomplete --output-dir /workspace/agent-runs/codex-p2-batch20
+```
+
+Add `--preflight` to preview the pending IDs. Each pending episode starts at
+reset. A valid completed action export is retained even when the robot missed
+the goal. Episodes that consumed the action budget are also retained, including failures without a valid export. Both validation splits use the same worker pool. The saved model,
+seed, action budget and spatial mode are inherited. Concurrency, GPU IDs and
+the session timeout can be overridden. For older plans the runner recovers the timeout from an episode receipt
+when available. The fallbacks are 2400 seconds and `/data/havln2`.
+
+Earlier incomplete traces, worker logs and batch snapshots are retained under
+`retry-attempts/prior-*/`. Replay and scoring use the current trace for each
+originally selected episode. Token totals include available receipts from
+earlier attempts. Quota snapshots in the batch root cover the latest attempt.
 
 ### Batch output and diagnostic archive
 
@@ -516,7 +537,7 @@ Use `route_next` with an evidence note after a completed turn or crossing to ret
 
 With a low view, straight-ahead candidate queries report measured height changes along visible headings. A single change is an edge. Consecutive changes of the same sign provide stair evidence. The reported lateral strips describe visible tread support at one cross section. Raised returns and missing strips can limit the approach. Level-view queries reuse the last low depth only at the same stance and heading. Repeated-approach hints report the overlapping fractions of the failed and proposed body sweeps outside the current footprint.
 
-Batch workers requeue one failed session initialization after the first wave only when the required MCP handshake closed before any CLI event or Habitat trace. These retries run serially. First-attempt diagnostics are under `startup-attempts/<split>-<id>/codex`; the retried episode uses its usual trace directory.
+When a worker fails before producing a valid export and has action budget remaining, the scheduler returns its episode to the same concurrent pool once. The retry starts from reset. The first trace, including Codex logs, is preserved under `retry-attempts/prior-*/traces/<split>-<id>`. An MCP handshake failure before any trace is created keeps its original `startup-attempts/<split>-<id>/codex` archive. Exhausted episodes retain their recorded outcome. A second worker failure ends the automatic retry.
 
 A straight-ahead candidate query can return `step_inspection` when evidence
 within the next footprint is missing. Routine views identify unresolved depth regions; the fixed blind area below a level camera alone adds no inspection request. After a measured RGB-D side slide, the receipt gives signed lateral motion (right positive). A straight candidate query before the next forward attempt can also report currently measured flank gaps around the swept body. Missing sides have no reported measurement. If a changed view drops a previously measured flank after a slide, the new view flags that loss of evidence once.

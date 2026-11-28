@@ -7,6 +7,7 @@ import numpy as np
 
 from ..perception import Geometry, Observation
 from . import display
+from .submap import PassiveSubmap
 from .grid import RollingGrid, body_pose
 from .odometry import Odometry, RGBDFrame, transform, rotation_deg
 
@@ -20,7 +21,9 @@ class SpatialMemory:
         n = round(settings["size_m"]/settings["cell_m"])
         if not 8<=n<=512 or not 0<self.near<self.far or not 1<=settings["keyframes"]<=32:
             raise ValueError("invalid spatial grid, depth range or keyframe limit")
-        self.grid = RollingGrid(settings["size_m"],settings["cell_m"],settings["dynamic_ttl_s"])
+        self.grid = RollingGrid(settings["size_m"],settings["cell_m"],settings["dynamic_ttl_s"],
+                                height_bands=settings.get("height_bands", False))
+        self.submap = PassiveSubmap(settings) if settings.get("passive_submap", False) else None
         self.vo = None
         try:
             device = settings["device"]
@@ -92,6 +95,8 @@ class SpatialMemory:
         if not np.isfinite(now) or now < self.stamp:
             raise ValueError("nonchronological observation")
         start = time.perf_counter()
+        if self.vo:
+            self.vo.stage_ms.clear()
         prev_quality = self.quality
         self.index,self.stamp = observation_id,now
         last_frame = self.frame
@@ -114,6 +119,7 @@ class SpatialMemory:
                 self._last_raw_rgb = self.frame.rgb if rgb.shape == self.frame.rgb.shape else rgb.copy()
                 self._last_raw_depth = depth.copy()
             if self.vo:
+                self.vo.stage_ms["preprocess"] = (time.perf_counter()-start)*1000
                 self.pose,self.quality,info,previous = self.vo.locate(self.frame)
                 self.relative = self.vo.adjacent
                 if (self.pose is None and last_frame is not None and last_frame.index+1==self.index
@@ -188,6 +194,19 @@ class SpatialMemory:
         except Exception as error:
             self.pose,self.quality = None,"LOST"
             info = dict(reason="spatial_update_error",detail=str(error)[:180])
+        segment = None
+        if self.submap is not None:
+            if self.pose is None and self.quality in ("LOST", "DEGRADED") and info.get("local_reference") is not None:
+                tick = time.perf_counter()
+                try:
+                    segment = self.submap.update(last_frame,self.frame,self.relative,self.cam,now)
+                except Exception as error:
+                    self.submap.reset()
+                    segment = {"error":str(error)[:180]}
+                if segment is not None:
+                    segment["update_ms"] = round((time.perf_counter()-tick)*1000,2)
+            else:
+                self.submap.reset()
         labels = self.grid.labels(now)
         edges = self.grid.drop_edges(self.cam.max_step_height)
         visible = labels | (self.grid.visited.astype("uint8")<<3) | (edges.astype("uint8")<<4)
@@ -202,6 +221,14 @@ class SpatialMemory:
         if self.vo and self.vo.last:
             frames[id(self.vo.last[0])] = self.vo.last[0]
         arrays = [a for obj in [self.grid]+list(frames.values()) for a in vars(obj).values() if isinstance(a,np.ndarray)]
+        grids = [self.grid]
+        if self.submap is not None and self.submap.grid is not None:
+            grids.append(self.submap.grid)
+            arrays.extend(a for a in vars(self.submap.grid).values() if isinstance(a,np.ndarray))
+            arrays.append(self.submap.raster)
+        for grid in grids:
+            if grid.bands is not None:
+                arrays.extend(vars(grid.bands).values())
         arrays.extend(a for a in (self._last_raw_rgb,self._last_raw_depth) if a is not None)
         self.record = dict(observation_id="obs_%06d"%self.index,quality=self.quality,backend=self.backend,
             rgbd_vo_ms=round((vo_end-start)*1000,2) if vo_end is not None else None,
@@ -221,6 +248,10 @@ class SpatialMemory:
                 sum(v.nbytes for p in self.places for v in p.values() if isinstance(v,np.ndarray)),
             process_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             measured_path_m=round(self.travel,3),visited_cells_window=int(self.grid.visited.sum()))
+        if segment is not None:
+            self.record["local_submap"] = segment
+        if self.vo:
+            self.record["vo_stage_ms"] = {k:round(v,2) for k,v in self.vo.stage_ms.items()}
         self.raster = visible
         self.record["front"] = self.local(0.,min(2.,self.far))
         if self.pose is not None:
@@ -273,7 +304,7 @@ class SpatialMemory:
         labels = self.raster & 3
         labels[((self.raster & 16) != 0) & (labels < 2)] = 5
         result = self.grid.corridor(labels,center,direction,self.cam.robot_radius,distance_m,
-                                    self.cam.forward_step,self.margin)
+                                    self.cam.forward_step,self.margin,edges=(self.raster & 16)!=0)
         result["map_consistency"] = self.record.get("map_consistency",{}).get("state","UNKNOWN")
         result["terrain"] = self.grid.terrain(center,direction,self.cam.robot_radius,distance_m,
                 self.grid.foot_height(center,self.cam.robot_radius),self.cam.max_step_height,result)

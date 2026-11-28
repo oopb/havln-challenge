@@ -344,6 +344,7 @@ function renderDetail(detail) {
         const select = document.createElement('select');
         select.setAttribute('aria-label','空间地图调试图层');
         const choices = [['bev','融合地图'],['metric_depth','线性米制深度'],['bev_clearance','机器人中心可通行区域'],['bev_diff','本帧变化与冲突']];
+        if (spatial.local_submap?.body) choices.push(['bev_local','失锁期间的独立局部地图']);
         if (spatial.world_from_camera) choices.push(['bev_cloud','单帧米制点云']);
         if (!spatial.skip_reason) choices.push(['bev_class','单帧地面、障碍与自由证据']);
         for (const [value,title] of choices) select.add(new Option(title,value));

@@ -15,8 +15,8 @@ EVIDENCE_POINT = {"type":"array","minItems":2,"maxItems":2,
                   "items":{"type":"number","minimum":0,"maximum":1},
                   "description":"For a fixed landmark identifying a turn or STOP, mark a visible point [x,y] on its surface (0..1). For a crossing, omit to record your stance."}
 
-ROUTE_NEXT = {"type": "string", "minLength": 1, "maxLength": 120,
-              "description": "Only with evidence of a completed route turn or crossing: next relation from the instruction."}
+ROUTE_NEXT = {"type": "string",
+              "description": "After a completed turn or crossing, copy a distinctive short excerpt (up to 120 characters) of the next instructed movement. For a sighting or detour, use evidence alone."}
 
 TOOLS = [
     {
@@ -79,8 +79,8 @@ MAP_TOOLS = [
         (MAP_NAMES[0], "Measured corridor geometry, hazards and gaps in coverage. Angles are right-positive.", {
             "angle_deg": {"type": "number", "minimum": -180, "maximum": 180},
             "distance_m": {"type": "number", "exclusiveMinimum": 0},
-            "surface_point": dict(EVIDENCE_POINT, description="Pictured [x,y] to measure camera-to-surface distance."),
-            "candidates": {"type": "boolean", "description":"Include measured openings and low-view height changes ahead. If the first tread stays hidden, inspect from another stance."}}),
+            "surface_point": dict(EVIDENCE_POINT, description="Optional [x,y] on an identified object when its distance matters."),
+            "candidates": {"type": "boolean", "description":"Include measured openings and visible tread directions. Unobserved floor has unknown clearance."}}),
         (MAP_NAMES[1], "Measured motion, visits, nearest keyframe and visual notes.", {"evidence_text": {"type":"string","minLength":1,"maxLength":80,"description":"Match a note by phrase or select its exact observation ID."},
             "include_evidence_rgb": {"type":"boolean","description":"With evidence_text, return the latest matching historical RGB to compare landmarks or a crossing."}}),
         (MAP_NAMES[2], "Local BEV with numbered visual evidence markers and legend.", {}))]

@@ -2,6 +2,7 @@
 from collections import deque
 import os
 import subprocess
+import time
 
 import numpy as np
 
@@ -132,10 +133,12 @@ class Odometry:
         self.far = far
         self.keys = deque(maxlen=max_keys)
         self.last = None
+        self.stage_ms = {}
         self.adjacent = None
         self.resection_candidates = {}
         self.first_gpu_failure = None
         self.gpu_failure = {}
+        self.gpu_retry_after = 0.
 
     def tensor_image(self, frame, exclude, device):
         o = self.o3d
@@ -152,7 +155,18 @@ class Odometry:
             method=odo.Method.Hybrid)
         return result.transformation.cpu().numpy()
 
+    def timed(self, stage, fn, *args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self.stage_ms[stage] = self.stage_ms.get(stage,0.) + (time.perf_counter()-start)*1000
+
     def match(self, a, b, flow=False, *, seed_flow=False):
+        stage = "flow_retry" if flow else "adjacent" if a.index+1==b.index else "keyframe"
+        return self.timed(stage,self._match,a,b,flow,seed_flow=seed_flow)
+
+    def _match(self, a, b, flow=False, *, seed_flow=False):
         import cv2
         if a.desc is None or b.desc is None or min(len(a.desc), len(b.desc)) < 12:
             return None, dict(reason="insufficient_features")
@@ -225,31 +239,40 @@ class Odometry:
             return None, dict(stats, reason="weak_or_implausible_consensus")
         source_mask = foreground_mask(a,b,seed)
         target_mask = foreground_mask(b,a,np.linalg.inv(seed))
+        device = self.device
+        if time.monotonic() < self.gpu_retry_after:
+            device = self.o3d.core.Device("CPU:0")
+            stats["registration_device"] = str(device)
         try:
-            T = self._hybrid(a, b, seed, source_mask, target_mask, self.device)
+            T = self.timed("hybrid_within_match",self._hybrid,a, b, seed, source_mask, target_mask, device)
         except RuntimeError as error:
             detail = str(error).strip()
-            stats.update(device=str(self.device), detail=detail)
-            if not str(self.device).startswith("CUDA:"):
+            stats.update(device=str(device), detail=detail)
+            if not str(device).startswith("CUDA:"):
                 return None, dict(stats, reason="open3d_registration_failed")
             if self.first_gpu_failure is None:
                 self.first_gpu_failure = dict(frame=b.index, detail=detail, device=str(self.device),
                                               visible_devices=os.getenv("CUDA_VISIBLE_DEVICES"),
                                               gpu_memory_mib=gpu_memory_snapshot())
-            retried = self.gpu_failure.get("frame") == b.index and self.gpu_failure.get("cpu_retry", False)
             self.gpu_failure = dict(frame=b.index, first_frame=self.first_gpu_failure["frame"],
-                                    device=str(self.device), detail=detail, cpu_retry=retried)
+                                    device=str(device), detail=detail, cpu_retry=False)
             if self.first_gpu_failure["frame"] == b.index:
                 self.gpu_failure["first_failure"] = self.first_gpu_failure
             resource_error = any(token in detail.lower() for token in (
                 "out of memory", "memory allocation", "memoryallocation", "alloc_failed",
                 "unable to create cublas handle", "out of resources"))
-            if retried or not resource_error:
+            # After OOM, the same CUDA context can report an unspecified CUDA
+            # error on later kernels. CPU Hybrid still has independent resources.
+            cuda_context_error = "cuda" in detail.lower() and "unknown error" in detail.lower()
+            if not (resource_error or cuda_context_error):
                 return None, dict(stats, reason="open3d_registration_failed")
+            # Keep all eligible matches (adjacent, flow and keyframes) available
+            # during pressure. Periodically probe the preferred GPU again.
+            self.gpu_retry_after = time.monotonic() + 5.
             self.gpu_failure["cpu_retry"] = True
             stats["registration_device"] = "CPU:0"
             try:
-                T = self._hybrid(a, b, seed, source_mask, target_mask, self.o3d.core.Device("CPU:0"))
+                T = self.timed("hybrid_within_match",self._hybrid,a, b, seed, source_mask, target_mask, self.o3d.core.Device("CPU:0"))
             except RuntimeError as cpu_error:
                 return None, dict(stats, reason="open3d_registration_failed", cpu_detail=str(cpu_error))
         if not np.isfinite(T).all():
@@ -335,9 +358,9 @@ class Odometry:
         # Recent appearance retrieves candidates; only two independently
         # resected views of the same anchor plus a Hybrid fit can reconnect.
         refs = {f.index:(f,p) for f,p in [*self.keys,self.last]}
-        candidates = sorted(refs.values(),key=lambda k:np.mean(abs(k[0].signature-frame.signature)))[:3]
+        candidates = self.timed("rank_keys", self.nearest_keys, refs.values(), frame)
         for anchor,world_from_anchor in candidates:
-            fit = self._resect(frame,anchor)
+            fit = self.timed("resection",self._resect,frame,anchor)
             if fit is None:
                 continue
             pose,stats = fit
@@ -357,6 +380,10 @@ class Odometry:
             reason = "verified_rgb_keyframe_resection" if anchor.index else "verified_rgb_origin_resection"
             return world,dict(stats,reason=reason,matched_key=anchor.index,reference=anchor.index)
         return None
+
+    @staticmethod
+    def nearest_keys(keys, frame):
+        return sorted(keys, key=lambda k:np.mean(abs(k[0].signature-frame.signature)))[:3]
 
     def locate(self, frame):
         self.adjacent = None  # current optical frame from immediately preceding optical frame
@@ -381,8 +408,8 @@ class Odometry:
             self.last = (frame,previous_pose)
             return previous_pose, "RELIABLE", dict(reason="identical_verified_rgbd",
                                                     reference=previous.index), (previous,previous_pose)
-        candidates = sorted((k for k in self.keys if k[0] is not previous),
-                            key=lambda k: np.mean(abs(k[0].signature-frame.signature)))[:3]
+        candidates = self.timed("rank_keys", self.nearest_keys,
+                                (k for k in self.keys if k[0] is not previous), frame)
         stats = {}
         for ref, anchor in [self.last]+candidates:
             T, info = self.match(ref,frame)

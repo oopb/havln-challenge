@@ -39,7 +39,7 @@ def measured_planes(geometry):
     return planes
 
 
-def review(geometry, angle=0.):
+def review(geometry, angle=0., *, measured_only=False):
     g=geometry
     planes=g.support_planes
     radius=g.camera.robot_radius+g.margin
@@ -47,14 +47,16 @@ def review(geometry, angle=0.):
     along=-g.x*math.sin(angle)+g.z*math.cos(angle)
     across=g.x*math.cos(angle)+g.z*math.sin(angle)
     support=np.zeros_like(g.valid)
-    for plane in planes:support |= plane['mask']
+    for plane in planes:
+        support |= plane['flat_pixels'] if measured_only else plane['mask']
     proof=dict(status='UNKNOWN',source='current_depth_local_support',terrain_certified=False,
         scope='next_atomic_step_only',reason='next_step_support_not_observed',
         planes=[{k:v for k,v in p.items() if k not in ('mask','flat_pixels')} for p in planes],
         samples=[],angle_rad=float(angle),max_step_height_m=g.camera.max_step_height)
     # Start beyond the current physical footprint. Do not demand a 1-2 m route.
     stations=np.arange(g.camera.robot_radius+.025,step+radius+.001,.05)
-    anchors=[p['height_m'] for p in planes if np.any(p['mask'] & (np.hypot(g.x,g.z)<=g.camera.robot_radius+.035))
+    near_origin = np.hypot(g.x,g.z)<=g.camera.robot_radius+.035
+    anchors=[p['height_m'] for p in planes if np.any(p['flat_pixels' if measured_only else 'mask'] & near_origin)
         and abs(p['height_m'])<=g.camera.max_step_height]
     previous=min(anchors,key=abs) if anchors else 0.
     proof['initial_height_m']=float(previous)
@@ -75,7 +77,15 @@ def review(geometry, angle=0.):
         x=np.sort(across[region])
         sample.update(height_m=height,observed_across_m=[float(x.min()),float(x.max())])
         proof['samples'].append(sample)
-        if x.min()>-lateral+.025 or x.max()<lateral-.025 or (len(x)>1 and np.diff(x).max()>.04):
+        gaps = []
+        if x.min()>-lateral+.025:
+            gaps.append("left")
+        if x.max()<lateral-.025:
+            gaps.append("right")
+        if len(x)>1 and np.diff(x).max()>.04:
+            gaps.append("interior")
+        if gaps:
+            sample["unobserved"] = gaps
             return proof
         if abs(height-previous)>g.camera.max_step_height+.01:
             proof.update(status='BLOCKED',reason='measured_step_or_drop_exceeds_collision_model')
@@ -152,6 +162,73 @@ def visible_treads(g):
                 break
         if candidate:
             result.append(candidate)
+    return result
+
+
+def _level_patch(g, along, across, floor, limit):
+    """Find the closest observed body-sized level patch in this strip."""
+    radius = g.camera.robot_radius
+    spacing = radius / 2
+    edges = np.arange(radius, limit + 1e-8, spacing)
+    if len(edges) < 5:
+        return None
+    inside = (along >= edges[0]) & (along <= edges[-1]) & (abs(across) <= radius)
+    measured = floor & inside
+    if not measured.any():
+        return None
+    counts, _, _ = np.histogram2d(along[measured], across[measured],
+                                  bins=(edges, np.linspace(-radius, radius, 6)))
+    occupied = inside & g.obstacles
+    blocked, _ = np.histogram(along[occupied], bins=edges)
+    covered = (counts >= 3).all(axis=1) & (blocked == 0)
+    for i in range(len(covered) - 3):
+        if covered[i:i+4].all():
+            return [round(float(edges[i]), 2), round(float(edges[i+4]), 2)]
+    return None
+
+
+def stair_approaches(g):
+    """Pair visible treads with first-step measurements in the same bearing."""
+    treads = visible_treads(g)
+    result = {"tread_evidence": treads or "UNKNOWN"}
+    by_angle = {t["bearing_right_deg"]: t for t in treads}
+    floor = np.zeros_like(g.valid)
+    for plane in g.support_planes:
+        floor |= plane["flat_pixels"] & (abs(g.height) < .06)
+    has_floor = floor.any()
+    turns = min(2, int(g.camera.hfov / (2 * g.camera.turn_angle)))
+    patches = []
+    for offset in range(-turns, turns + 1):
+        bearing = offset * g.camera.turn_angle
+        yaw = math.radians(bearing)
+        tread = by_angle.get(bearing)
+        if has_floor:
+            along = g.z * math.cos(yaw) + g.x * math.sin(yaw)
+            across = g.x * math.cos(yaw) - g.z * math.sin(yaw)
+            span = _level_patch(g, along, across, floor, tread["along_m"] if tread else 1.5)
+            if span:
+                patches.append((span[0], abs(bearing), bearing, span))
+        if tread is None and (treads or offset != 0):
+            continue
+        # review uses left-positive angles; tool bearings are right-positive.
+        proof = review(g, -yaw, measured_only=True)
+        if proof["status"] == "SUPPORTED":
+            detail = {"floor_delta_m": round(proof["end_height_m"] - proof["initial_height_m"], 2)}
+        else:
+            sample = proof["samples"][-1]
+            if proof["status"] == "BLOCKED":
+                detail = {"height_risk_at_m": sample["along_m"]}
+            else:
+                detail = {"floor_unobserved_at_m": sample["along_m"]}
+                if "unobserved" in sample:
+                    detail["unobserved"] = sample["unobserved"]
+        if tread is None:
+            result["first_step_ahead"] = detail
+        else:
+            tread["first_step"] = detail
+    if patches:
+        _, _, bearing, span = min(patches)
+        result["measured_level_floor_patch"] = {"bearing_right_deg": bearing, "range_m": span}
     return result
 
 

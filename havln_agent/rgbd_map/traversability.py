@@ -32,7 +32,7 @@ def _contact(lo, hi, direction, radius):
     return t
 
 
-def corridor(grid, labels, center, direction, radius, limit, step, margin):
+def corridor(grid, labels, center, direction, radius, limit, step, margin, *, edges=None):
     lateral = np.array([direction[1],-direction[0]])
     end = center+max(step,limit)*direction
     # Include a one-cell UNKNOWN border and space on the flanks for width.
@@ -48,11 +48,36 @@ def corridor(grid, labels, center, direction, radius, limit, step, margin):
     state = state[unconfirmed]
     hi = lo+grid.cell
     t = _contact(lo,hi,direction,radius)
+    # The unmeasured remainder of a partly occupied cell still limits the
+    # confirmed free prefix. It does not establish a specific contact.
+    cell_entry = t.copy() if grid.bands is not None else t
+    hit_lo,hit_hi = lo,hi
+    partial = np.zeros(len(t),bool)
+    if grid.bands is not None and edges is not None:
+        iz,ix = z.ravel()[unconfirmed],x.ravel()[unconfirmed]
+        history = np.flatnonzero(state==2)
+        zz,xx = iz[history],ix[history]
+        history = history[~grid.current_hits[zz,xx] & ~edges[zz,xx]]
+        zz,xx = iz[history],ix[history]
+        votes = grid.bands.votes[zz,xx] >= 16
+        history = history[votes.any(axis=1)]
+        zz,xx = iz[history],ix[history]
+        if len(history):
+            rectangles = grid.bands.bounds[zz,xx]
+            supported = grid.bands.votes[zz,xx,:,None] >= 16
+            # Pad by half a cell for measurement/placement uncertainty, within
+            # the original conservative cell boundary.
+            lower = np.where(supported,rectangles[:,:,:2],np.inf).min(axis=1)-center-grid.cell/2
+            upper = np.where(supported,rectangles[:,:,2:],-np.inf).max(axis=1)-center+grid.cell/2
+            hit_lo,hit_hi = lo.copy(),hi.copy()
+            hit_lo[history],hit_hi[history] = np.maximum(lo[history],lower),np.minimum(hi[history],upper)
+            t[history] = _contact(hit_lo[history],hit_hi[history],direction,radius)
+            partial[history] = t[history] > cell_entry[history]
     def first(mask, values):
         return float(np.min(values[mask],initial=np.inf))
     hit = first(state>=2,t)
     edge = first(state==5,t)
-    unseen = first(state==0,t)
+    unseen = first((state==0)|partial,cell_entry)
     def status(horizon):
         return "BLOCKED" if hit<=horizon else "UNKNOWN" if unseen<=horizon else "OBSERVED_FREE"
     free = min(limit,hit,unseen)
@@ -70,7 +95,7 @@ def corridor(grid, labels, center, direction, radius, limit, step, margin):
         widths = [min(1.5,max(0.,first(prefix & (side*sign+half>=0),side*sign-half)))
                   for sign in (-1,1)]
         width = round(sum(widths),3)
-    distance = np.linalg.norm(np.maximum(np.maximum(lo,-hi),0),axis=1)
+    distance = np.linalg.norm(np.maximum(np.maximum(hit_lo,-hit_hi),0),axis=1)
     obstacles = ((state==2)|(state==3)) & (t<=limit)
     obstacle_distance = first(obstacles,distance)
     def contact_evidence(mask):
@@ -85,8 +110,12 @@ def corridor(grid, labels, center, direction, radius, limit, step, margin):
             cells &= state==3
         elif np.any(cells & current):
             cells &= current
-        sides = (lo[cells]+.5*grid.cell) @ lateral
-        half = .5*grid.cell*np.abs(lateral).sum()
+        if hit_lo is lo:
+            sides = (lo[cells]+.5*grid.cell) @ lateral
+            half = .5*grid.cell*np.abs(lateral).sum()
+        else:
+            sides = .5*(hit_lo[cells]+hit_hi[cells]) @ lateral
+            half = .5*(hit_hi[cells]-hit_lo[cells]) @ np.abs(lateral)
         if np.all(sides < -half):
             region = "left"
         elif np.all(sides > half):
@@ -114,7 +143,7 @@ def corridor(grid, labels, center, direction, radius, limit, step, margin):
         if source["obstacle_source"]=="history" and source["first_contact_kind"]=="occupancy" and verified.any():
             source["step_hazard"] = contact_evidence(verified)
     dyn = first((state==3)&(t<=limit),distance)
-    margin_hit = first(state>=2,_contact(lo,hi,direction,radius+margin))
+    margin_hit = first(state>=2,_contact(hit_lo,hit_hi,direction,radius+margin))
     return dict(state=status(limit),step_state=status(step),free_m=round(free,3),
                 obstacle_m=round(obstacle_distance,3) if np.isfinite(obstacle_distance) else None,
                 sweep_contact_m=reported(hit),dynamic_m=round(dyn,3) if np.isfinite(dyn) else None,

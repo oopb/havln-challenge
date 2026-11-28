@@ -228,18 +228,119 @@ class CodexEpisodeTests(unittest.TestCase):
         def call(name, **args):
             return server._dispatch("tools/call", dict(name=name, arguments=args))["content"]
         first = json.loads(call("observe")[0]["text"])["observation_id"]
-        call("observe", evidence="Through the arch, facing the aisle.", route_next="Enter the first left doorway")
+        call("observe", evidence="On the landing, facing the stairs.", route_next="go down the stairs.")
+        call("observe", evidence="Stairs still visible.", route_next="Go down the stairs")
+        self.assertEqual(ep.last_crossing["observation_id"], first)
+        detour = json.loads(call("observe", evidence="Chair beside another doorway.",
+                                 route_next="Check the other opening.")[0]["text"])
+        self.assertIn("route_update", detour["evidence"])
+        self.assertNotIn("route_update", ep.route_evidence[-1])
         call("observe", evidence="Another chair visible.")
         ep.route_evidence.pop(0)  # older than the bounded text history
         result = call("query_navigation_history", evidence_text=first, include_evidence_rgb=True)
         info = json.loads(result[0]["text"])
-        self.assertEqual(info["last_crossing"]["next_relation"], "Enter the first left doorway")
+        self.assertEqual(info["last_crossing"]["next_relation"], "Go down the stairs")
+        self.assertEqual(info["last_crossing"]["observation_id"], first)
         self.assertEqual(info["historical_rgb_observation_id"], first)
         self.assertEqual(info["historical_view_location"], "UNKNOWN")
         self.assertEqual(len(result), 2)
         bad = json.loads(call("step", actions=["STOP"], route_next="turn right")[0]["text"])
         self.assertEqual(bad["status"], "TOOL_ERROR")
         self.assertFalse(ep.done)
+
+    def test_long_route_excerpt_preserves_checkpoint_and_executes_valid_action(self):
+        ep = self.controller
+        ep.observe()
+        ep.observe(evidence="On the landing.", route_next="go down the stairs")
+        checkpoint = dict(ep.last_crossing)
+        server = MCPServer(ep)
+        for tool, action in (("observe", "TURN_LEFT"), ("step", "MOVE_FORWARD")):
+            reply = server._dispatch("tools/call", dict(name=tool, arguments=dict(
+                actions=[action], evidence="Stairs in view.", route_next="a" * 121)))
+            info = json.loads(reply["content"][0]["text"])
+            self.assertFalse(reply["isError"], info)
+            self.assertEqual(info["executed"], [action])
+            self.assertIn("visual_note_only", info["evidence"]["route_update"])
+            self.assertEqual(ep.last_crossing, checkpoint)
+            self.assertEqual(len(reply["content"]), 3)
+
+    def test_terrain_report_has_one_stance_and_expires_on_base_action(self):
+        ep = self.controller
+        ep.max_steps = 20
+        ep.mapper = SimpleNamespace(record={}, stamp=0, update=lambda *_: None,
+                                    query=lambda *_, **kw: {}, summary=lambda: None)
+        query = lambda: ep.map_query("query_local_map", {"candidates": True})[0]
+        ep.observe(actions=["LOOK_DOWN"])
+        first = query()
+        self.assertEqual(first["tread_evidence"], "UNKNOWN")
+        self.assertIn("floor_unobserved_at_m", first["first_step_ahead"])
+        ep.observe(actions=["LOOK_UP"])
+        self.assertEqual(query()["terrain_unchanged_since"], first["observation_id"])
+        detailed = query()
+        self.assertEqual(detailed["low_observation_id"], first["observation_id"])
+        self.assertEqual(detailed["first_step_ahead"], first["first_step_ahead"])
+        ep.observe(actions=["TURN_RIGHT"])
+        self.assertNotIn("terrain_unchanged_since", query())
+        self.assertNotIn("tread_evidence", query())
+        ep.observe(actions=["LOOK_DOWN"])
+        self.assertIn("tread_evidence", query())
+
+    def test_crossing_history_keeps_approach_when_a_new_stop_clause_is_recorded(self):
+        ep = self.controller
+        ep.instruction = "Pass the door. Turn left at the clock. Pass the door. Stop beside the sofa."
+        ep.observe()
+        first = ep._last_observed_id
+        ep.observe(evidence="Inside first door.", route_next="turn left at the clock")
+        ep.observe(evidence="Another door visible.", route_next="Pass the door")
+        self.assertEqual(ep.last_crossing["observation_id"], first)
+        ep.observe(evidence="Through the left arch by the clock.", route_next="Stop beside the sofa.")
+        ep.route_evidence.clear()  # exercise recall after bounded history eviction
+        ep._recheck_heading = ep._heading_deg
+        auto = ep._route_context()["last_crossing"]
+        self.assertEqual(auto["next_relation"], "Stop beside the sofa")
+        self.assertNotIn("prior_relation", auto)
+        query = lambda: ep.map_query("query_navigation_history", {})[0]["last_crossing"]
+        self.assertEqual(query()["prior_relation"], "Turn left at the clock")
+        repeated = query()
+        self.assertEqual(repeated["prior_crossing_id"], first)
+        self.assertEqual(repeated["next_relation"], auto["next_relation"])
+        self.assertNotIn("prior_relation", repeated)
+        history, rgb = ep.map_query("query_navigation_history", dict(evidence_text=first, include_evidence_rgb=True))
+        self.assertTrue(rgb)
+        self.assertEqual(history["historical_rgb_observation_id"], first)
+        crossing = history["last_crossing"]
+        self.assertEqual(crossing["prior_crossing_id"], first)
+        self.assertEqual(crossing["prior_relation"], "Turn left at the clock")
+        self.assertEqual(crossing["next_relation"], "Stop beside the sofa")
+        ep.observe(evidence="Leaving the sofa.", route_next="Turn left at the clock")
+        self.assertEqual(query()["prior_relation"], "Stop beside the sofa")
+
+    def test_visible_tread_and_first_step_are_measured_in_same_bearing(self):
+        from havln_agent.terrain import stair_approaches
+        x, z = np.meshgrid(np.arange(-.9, .9, .006), np.arange(0., 1.3, .006))
+        yaw = np.radians(30)
+        along, across = z*np.cos(yaw) + x*np.sin(yaw), x*np.cos(yaw) - z*np.sin(yaw)
+        strip = abs(across) <= .13
+        height = np.where(along < .6, 0., -.14)
+        floor = strip & (along < .6)
+        tread = strip & (along >= .6)
+        g = SimpleNamespace(camera=camera(), margin=0., x=x, z=z, height=height,
+                            valid=strip, obstacles=np.zeros_like(strip))
+        def report(near):
+            g.support_planes = [dict(height_m=h, mask=m, flat_pixels=m)
+                                for h, m in ((0., near), (-.14, tread))]
+            return stair_approaches(g)
+        def right(data):
+            return next(t for t in data["tread_evidence"] if t["bearing_right_deg"] == 30)
+        visible = report(floor)
+        self.assertEqual(right(visible)["first_step"], {"floor_delta_m": 0.})
+        hidden = report(floor & (along > .24))
+        self.assertIn("floor_unobserved_at_m", right(hidden)["first_step"])
+        self.assertLess(right(hidden)["height_change_m"], 0.)
+        self.assertGreaterEqual(hidden["measured_level_floor_patch"]["range_m"][0], .2)
+        # A vertical obstacle on the approach rules out this floor patch as a staging area.
+        g.obstacles = floor
+        self.assertNotIn("measured_level_floor_patch", report(floor))
 
     def test_route_evidence_is_tied_to_seen_view_and_saved_across_actions(self):
         ep = self.controller
@@ -676,7 +777,7 @@ class CodexEpisodeTests(unittest.TestCase):
         near["depth"][4:9, :4] = 0.28
         missing = self.env.image()
         missing["depth"][:, :5] = 0
-        for at_observe, at_step in ((near, self.env.image()), (self.env.image(), near), (missing, missing)):
+        for at_observe, at_step in ((near, self.env.image()), (self.env.image(), near), (near, near), (missing, missing)):
             with patch.object(self.env, "get_observations_at", return_value=at_observe):
                 agent.observe()
             with patch.object(self.env, "get_observations_at", return_value=at_step):
@@ -685,12 +786,16 @@ class CodexEpisodeTests(unittest.TestCase):
                 self.assertEqual(reply["executed"], [])
                 self.assertTrue(reply["depth_sent"])
                 reason = reply["person_risk"]["reason"]
-                if at_step is near and at_observe is not near:
+                self.assertEqual(reply["observation_id"], reply["person_risk"]["observation_id"])
+                if at_step is not at_observe:
                     self.assertEqual(reason, "reidentify_in_current_view")
+                    self.assertNotEqual(reply["observation_id"], reply["person_risk"]["previous_box_observation_id"])
+                    if at_step is near:
+                        self.assertEqual(reply["person_risk"]["changed_region"]["region"], "left")
                 else:
                     self.assertEqual(reason, "missing_depth" if at_observe is missing else "passing_margin")
                     self.assertEqual(reply["person_risk"]["region"], "left")
-                    self.assertNotEqual(reply["observation_id"], reply["person_risk"]["observation_id"])
+                    self.assertEqual(reply["person_risk"]["same_stance_comparison"], "unchanged")
                 self.assertEqual(agent._last_observed_id, reply["observation_id"])
                 self.assertFalse(agent._view_needs_observe)
         agent.observe()
@@ -951,6 +1056,40 @@ class CodexEpisodeTests(unittest.TestCase):
         view, _, _ = ep.observe(actions=["TURN_LEFT"])
         self.assertNotIn("previous_flank_gap_m_now_unverified", view)
 
+    def test_repeated_small_slide_needs_depth_on_opposite_flank(self):
+        ep = self.controller
+        ep.spatial_mode, ep.max_steps = "active", 20
+        mapper = SimpleNamespace(record={}, frame=None, summary=lambda: None)
+        def update(rgb, depth, index, stamp):
+            mapper.record = dict(observation_id="obs_%06d" % index, quality="RELIABLE",
+                                 moved_m=.25, base_elevation_m=0., body=[.016 * index, .25 * index, 0.],
+                                 registration=dict(reference=index-1))
+            return mapper.record
+        mapper.update = update
+        ep.mapper = mapper
+        ep.observe()
+        # Two same-direction deflections with observed clearance do not interrupt.
+        forward = "MOVE_FORWARD"
+        self.assertEqual(ep.step([forward] * 2)["executed"], [forward] * 2)
+        ep.observe(actions=["TURN_LEFT"])
+        self.assertIsNone(ep._previous_lateral_m)
+        original = self.env.image
+        def blind_left():
+            image = original()
+            image["depth"][:, 5:7] = 0
+            return image
+        with patch.object(self.env, "image", side_effect=blind_left):
+            ep.observe()
+            result, rgb, depth = ep.step([forward] * 3, return_view=True)
+        self.assertEqual(result["executed"], [forward] * 2)
+        self.assertEqual(result["status"], "SIDE_SLIDE")
+        self.assertEqual(result["skipped_count"], 1)
+        self.assertEqual(result["drift_flank"]["region"], "left_edge")
+        self.assertTrue(rgb and depth)
+        self.assertIsNone(ep.planar_drift_sample({"base_elevation_m": .2},
+                                                  {"base_elevation_m": 0.}, -.02, .25))
+        self.assertIsNone(ep.planar_drift_sample({}, {}, .02, .25))
+
     def test_verified_local_slide_stops_batch_even_when_map_is_lost(self):
         ep = self.controller
         ep.spatial_mode = "active"
@@ -970,6 +1109,8 @@ class CodexEpisodeTests(unittest.TestCase):
         row = json.loads((ep.directory / "steps.jsonl").read_text())
         self.assertEqual((row["motion_source"], row["lateral_displacement_m"]), ("adjacent_rgbd", .06))
         self.assertEqual((result["lateral_right_m"], row["lateral_right_m"]), (-.06, -.06))
+        self.assertEqual(result["motion_hint"]["last_local_motion_m"], dict(forward=.24, right=-.06))
+        self.assertNotIn("similar_stalled_approach", result["motion_hint"])
         mapper.stamp = 0
         mapper.query = lambda *args, **kwargs: dict(step_state="UNKNOWN")
         query = lambda: ep.map_query("query_local_map", {"candidates": True})[0]
@@ -1446,6 +1587,86 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertIsNone(ep._motion_hint(()))
         ep.mapper.record["quality"] = "LOST"
         self.assertIsNone(ep._motion_hint(()))
+
+    def test_overlapping_stall_uses_pictured_flank_without_promoting_history(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        ep.mapper = SimpleNamespace(record=dict(observation_id=ep.current_id, measured_path_m=0.,
+                                    quality="RELIABLE", body=[0., 0., 0.]), summary=lambda: None)
+        ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2)))]
+        ep.current.depth[4:9, 9:12] = .2
+        hint = ep._observation_payload()[0]["motion_hint"]
+        self.assertLess(hint["current_sweep_gap_m"]["right_edge"], 0.)
+        ep.current.depth[:] = 1.
+        ep.mapper.record["front"] = dict(step_state="BLOCKED", first_contact_kind="occupancy",
+                                         obstacle_source="history")
+        hint = ep._observation_payload()[0]["motion_hint"]
+        self.assertEqual(hint["similar_stalled_approach"], "inspect_stalled_sweep")
+        self.assertNotIn("current_sweep_gap_m", hint)
+
+    def test_measured_stall_pauses_overlapping_sweep_once_per_failed_advance(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        mapper = SimpleNamespace(record={}, summary=lambda: None)
+        def update(rgb, depth, index, stamp):
+            mapper.record = dict(observation_id="obs_%06d" % index, measured_path_m=0.,
+                                 quality="RELIABLE", body=[0., 0., 0.], moved_m=0.,
+                                 registration=dict(reference=index-1),
+                                 front=dict(step_state="BLOCKED", obstacle_source="history"))
+            return mapper.record
+        mapper.update = update
+        ep.mapper = mapper
+        ep.observe()
+        ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2)))]
+        ep.actions.append("MOVE_FORWARD")
+        reply, rgb, depth = ep.step(["MOVE_FORWARD", "MOVE_FORWARD"], return_view=True)
+        self.assertEqual(reply["status"], "REVIEW_STALLED_SWEEP")
+        self.assertEqual((reply["executed"], reply["skipped_count"]), ([], 2))
+        self.assertTrue(rgb and depth)
+        self.assertGreater(reply["motion_hint"]["next_sweep_overlapping"], .9)
+        self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+        self.assertEqual(ep.step(["MOVE_FORWARD"])["status"], "REOBSERVE_FORWARD")
+
+    def test_stall_review_uses_refreshed_frame_and_requires_continuous_registration(self):
+        for case in ("cleared", "relocalized", "lost"):
+            with self.subTest(case=case):
+                ep = CodexEpisode(FakeHabitat(), camera(), "1", "test", 4,
+                                  Path(self.tempdir.name) / case)
+                ep.spatial_mode = "active"
+                mapper = SimpleNamespace(record={}, summary=lambda: None)
+                def update(rgb, depth, index, stamp):
+                    current = index > 1
+                    mapper.record = dict(observation_id="obs_%06d" % index, measured_path_m=0.,
+                                         quality="LOST" if current and case == "lost" else "RELIABLE",
+                                         body=[0., 0., 0.], moved_m=0.,
+                                         registration=dict(reference=index-1),
+                                         front=dict(step_state="BLOCKED", obstacle_source="history"))
+                    if current and case == "cleared":
+                        mapper.record["front"] = dict(step_state="UNKNOWN")
+                    if current and case == "relocalized":
+                        mapper.record["registration"]["matched_key"] = 0
+                    return mapper.record
+                mapper.update = update
+                ep.mapper = mapper
+                ep.observe()
+                ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2)))]
+                ep.actions.append("MOVE_FORWARD")
+                reply = ep.step(["MOVE_FORWARD"])
+                self.assertEqual(reply["executed"], ["MOVE_FORWARD"])
+                self.assertIsNone(ep._reviewed_stall)
+
+    def test_map_inspection_requires_a_measured_stall_or_mapped_tread(self):
+        ep = self.controller
+        g = MagicMock()
+        g.sweep_base_inspection.return_value = dict(region="lower_left", action="inspect_low_rgbd")
+        history = dict(evidence="historical_occupancy", sweep_region="left")
+        self.assertIsNone(ep._mapped_step_inspection(g, history, None))
+        self.assertIsNone(ep._mapped_step_inspection(g, history, {"recent_stall_directions_deg": [0]}))
+        self.assertTrue(ep._mapped_step_inspection(g, history, {"similar_stalled_approach": "inspect_stalled_sweep"}))
+        g.sweep_base_inspection.assert_called_once_with("left", None, support=False)
+        g.sweep_base_inspection.return_value = None
+        self.assertIsNone(ep._mapped_step_inspection(g, dict(evidence="mapped_height_edge"), None))
+        g.sweep_base_inspection.assert_called_with("center", None, support=True)
 
     def test_tiny_normal_actions_do_not_add_motion_hint_or_change_export(self):
         first = self.controller.observe(actions=["TURN_LEFT"])[0]

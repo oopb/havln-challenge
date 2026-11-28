@@ -9,8 +9,10 @@ import gzip
 import json
 from pathlib import Path
 import random
+import shutil
+import tempfile
 
-from .submission_contract import atomic_json, check_rows
+from .submission_contract import ACTIONS, atomic_json, check_rows
 from .simulator_evaluation import publish_run_metrics
 
 PHASE2_EPISODES = 3408
@@ -86,6 +88,144 @@ def planned_splits(plan):
     return {plan["split"]: plan["selected_episode_ids"]}
 
 
+def completed_row(trace, episode_id, summary):
+    row = _load(trace / "result.json").get("row")
+    if (summary.get("completed") is not True or not isinstance(row, dict)
+            or row.get("episode_id") != episode_id or not isinstance(row.get("actions"), list)):
+        return None
+    try:
+        check_rows([row], [episode_id])
+    except (ValueError, TypeError):
+        return None
+    return row
+
+
+def retry_disposition(trace, ident, max_steps):
+    """Classify from durable evaluation evidence, independent of navigation score."""
+    summary = _load(trace / "summary.json")
+    if completed_row(trace, ident, summary) is not None:
+        return "valid_export"
+    if summary.get("stop_reason") in ("action_budget_exhausted", "budget_guard_stop"):
+        return "step_budget_exhausted"
+    if type(max_steps) is not int or not 1 <= max_steps <= 500:
+        raise ValueError("Invalid max_steps in batch plan")
+    if type(summary.get("steps")) is int and summary["steps"] >= max_steps:
+        return "step_budget_exhausted"
+    # A worker can exit between its last atomic action and writing the summary.
+    steps = trace / "steps.jsonl"
+    if steps.is_file():
+        with steps.open() as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(row, dict) and type(row.get("step")) is int
+                        and row["step"] >= max_steps - 1 and row.get("action") in ACTIONS):
+                    return "step_budget_exhausted"
+    return "incomplete"
+
+
+def attempt_backup(root):
+    parent = root / "retry-attempts"
+    parent.mkdir(exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix="prior-", dir=str(parent)))
+    backup.chmod(parent.stat().st_mode & 0o777)
+    return backup
+
+
+def prepare_worker_retry(root, split, ident):
+    plan = _load(root / "batch_plan.json")
+    if int(ident) not in map(int, planned_splits(plan).get(split, [])):
+        raise ValueError("Episode outside the batch plan")
+    trace = root / "traces" / (split + "-" + ident)
+    reason = retry_disposition(trace, ident, plan["max_steps"])
+    result = {"reason": reason}
+    if reason == "incomplete" and trace.exists():
+        backup = attempt_backup(root) / "traces" / trace.name
+        backup.parent.mkdir()
+        trace.rename(backup)
+        result["prior_trace"] = str(backup.relative_to(root))
+    return result
+
+
+def retry_state(root, prepare=False):
+    """Read the original selection. Move only incomplete attempts aside before running."""
+    root = Path(root)
+    plan = _load(root / "batch_plan.json")
+    if plan.get("architecture") != "codex_batch_v1":
+        raise ValueError("Missing or invalid Codex batch_plan.json")
+    splits = planned_splits(plan)
+    workers = _load(root / "batch_worker_results.json").get("episodes", {})
+    pending = []
+    exhausted = []
+    if plan.get("phase") not in ("phase1", "phase2"):
+        raise ValueError("Invalid phase in batch_plan.json")
+    allowed = ("test",) if plan["phase"] == "phase2" else ("val_seen", "val_unseen")
+    for split, ids in splits.items():
+        if split not in allowed or not ids or len({int(i) for i in ids}) != len(ids):
+            raise ValueError("Invalid split or episode selection in batch_plan.json")
+        for i in ids:
+            ident = str(int(i))
+            trace = root / "traces" / (split + "-" + ident)
+            if "timeout_seconds" not in plan:
+                limit = _load(trace / "codex/run_status.json").get("wall_time_limit_seconds")
+                if type(limit) is int and 1 <= limit <= 14400:
+                    plan["timeout_seconds"] = limit
+            key = ident if len(splits) == 1 else trace.name
+            disposition = retry_disposition(trace, ident, plan["max_steps"])
+            if disposition == "step_budget_exhausted":
+                exhausted.append((split, int(ident)))
+            elif disposition == "incomplete":
+                pending.append((split, int(ident)))
+                workers.pop(key, None)
+            elif key not in workers:
+                # A host interruption can lose the batch receipt after an episode
+                # finished. Keep the verified export and its actual CLI receipt.
+                status = _load(trace / "codex/run_status.json")
+                workers[key] = {"returncode": status.get("codex_exit_code"),
+                                "source": "episode_receipt", "export_valid": True}
+    if not splits:
+        raise ValueError("Empty batch plan")
+    if prepare and pending:
+        backup = attempt_backup(root)
+        for name in ("batch_worker_results.json", "batch_quota.json", "run_status.json",
+                     "batch_status.json", "codex_usage.json", "score_metrics.json"):
+            if (root/name).is_file():
+                shutil.copy2(root/name, backup/name)
+        for split, i in pending:
+            name = "%s-%s" % (split, i)
+            for rel in (Path("traces")/name, Path("startup-attempts")/name,
+                        Path("worker-" + name + ".log"), Path("worker-" + name + "-retry.log")):
+                if (root/rel).exists():
+                    (backup/rel).parent.mkdir(exist_ok=True)
+                    (root/rel).rename(backup/rel)
+        # Persist the retained receipts now. A second interruption must not
+        # associate an old failure code with a new valid export.
+        atomic_json(root / "batch_worker_results.json", {"episodes": workers})
+    final = _load(root/"run_status.json")
+    finalized = (final.get("success") is True and final.get("completed_episodes")
+                 == sum(len(ids) for ids in splits.values()) and (root/"batch_status.json").is_file())
+    return {"plan": plan, "pending": pending, "exhausted": exhausted, "workers": workers, "finalized": finalized}
+
+
+def attempt_usage(trace, archives):
+    receipts = [p/"codex/codex_usage.json" for p in archives if p.is_dir()]
+    usage = _load(trace/"codex/codex_usage.json").get("tokens") or {}
+    if not receipts:
+        return usage
+    attempts = [usage] + [_load(p).get("tokens") or {} for p in receipts]
+    combined = {}
+    for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"):
+        known = [a[key] for a in attempts if type(a.get(key)) is int and a[key] >= 0]
+        combined[key] = sum(known) if known else None
+    # An incomplete receipt can have a known subtotal.
+    complete = all(a.get("status") == "complete" and
+                   all(type(a.get(k)) is int and a[k] >= 0 for k in combined) for a in attempts)
+    combined["status"] = "complete" if complete else "partial"
+    return combined
+
+
 def aggregate(root):
     """Aggregate all requested workers without fabricating missing consumption.
 
@@ -107,22 +247,22 @@ def aggregate(root):
                  reasoning_output_tokens=0, total_tokens=0)
     token_missing = False
     token_partial = False
+    worker_errors = False
     tasks = [(split, ident) for split, ids in expected.items() for ident in ids]
+    archives = list((root/"retry-attempts").glob("prior-*"))
     for split, episode_id in tasks:
         path = root / "traces" / (split + "-" + episode_id)
         status = _load(path / "codex" / "run_status.json")
-        usage = _load(path / "codex" / "codex_usage.json").get("tokens") or {}
+        previous = [a/layer/path.name for a in archives for layer in ("traces", "startup-attempts")]
+        usage = attempt_usage(path, previous + [root/"startup-attempts"/path.name])
         summary = _load(path / "summary.json")
-        result = _load(path / "result.json")
         worker = worker_results.get(episode_id if len(expected) == 1 else split + "-" + episode_id, {})
-        row = result.get("row")
-        valid = False
-        if isinstance(row, dict) and row.get("episode_id") == episode_id:
-            try:
-                check_rows([row], [episode_id])
-                valid = bool(summary.get("completed"))
-            except (ValueError, AssertionError, TypeError):
-                pass
+        row = completed_row(path, episode_id, summary)
+        valid = row is not None
+        verified_without_receipt = (worker.get("source") == "episode_receipt" and
+                                    worker.get("returncode") is None and valid)
+        if worker.get("returncode") != 0 and not verified_without_receipt:
+            worker_errors = True
         if valid:
             rows[split].append(row)
         numbers = {key: usage.get(key) for key in total}
@@ -144,7 +284,6 @@ def aggregate(root):
                              worker_log=worker.get("log_file")))
     completed = sum(len(split_rows) for split_rows in rows.values())
     all_valid = completed == len(tasks)
-    any_worker_failed = any(e["worker_exit_code"] != 0 for e in episodes)
     tokens = {
         "status": ("unavailable" if token_missing and not any(
             e.get("total_tokens") is not None for e in episodes) else
@@ -160,7 +299,7 @@ def aggregate(root):
         schema_version=1, architecture="codex_batch_v1", phase=plan["phase"],
         selected_ids_by_split=expected, episode_count=len(tasks),
         completed_episodes=completed, failed_episodes=len(tasks) - completed,
-        worker_errors=any_worker_failed, success=all_valid and not any_worker_failed,
+        worker_errors=worker_errors, success=all_valid and not worker_errors,
         official_submission=False, episodes=episodes, tokens=tokens,
         archive_requested=plan.get("auto_archive", True))
     if len(expected) == 1:
@@ -199,8 +338,18 @@ def aggregate(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--inspect-retry", action="store_true")
+    mode.add_argument("--prepare-retry", action="store_true")
+    mode.add_argument("--prepare-worker-retry", nargs=2, metavar=("SPLIT", "ID"))
     args = parser.parse_args()
-    print(json.dumps(aggregate(args.output_dir), ensure_ascii=False))
+    if args.prepare_worker_retry:
+        split, ident = args.prepare_worker_retry
+        print(json.dumps(prepare_worker_retry(args.output_dir, split, str(int(ident)))))
+        return
+    result = (retry_state(args.output_dir, prepare=args.prepare_retry)
+              if args.inspect_retry or args.prepare_retry else aggregate(args.output_dir))
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":
