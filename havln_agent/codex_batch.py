@@ -12,7 +12,7 @@ import random
 import shutil
 import tempfile
 
-from .submission_contract import ACTIONS, atomic_json, check_rows
+from .submission_contract import ACTIONS, atomic_json, check_rows, sha256
 from .simulator_evaluation import publish_run_metrics
 
 PHASE2_EPISODES = 3408
@@ -60,7 +60,7 @@ def select_episodes(candidates, episode_start=None, episode_limit=None, random_e
     return available[:episode_limit]
 
 
-def dataset_ids(data_root, split):
+def dataset_manifest(data_root, split):
     if split not in ("test", "val_seen", "val_unseen"):
         raise ValueError("unsupported split")
     path = Path(data_root) / "HA-R2R" / split / (split + ".json.gz")
@@ -71,7 +71,14 @@ def dataset_ids(data_root, split):
         raise ValueError("duplicate episode ids in dataset")
     if split == "test" and set(ids) != set(range(1, PHASE2_EPISODES + 1)):
         raise ValueError("Phase 2 test IDs must be exactly 1..3408")
-    return ids
+    instructions = {str(i): ep["instruction"]["instruction_text"] for i, ep in zip(ids, episodes)}
+    if any(not isinstance(v, str) or not v.strip() for v in instructions.values()):
+        raise ValueError("Empty or invalid public instruction")
+    return {"instructions": instructions, "sha256": sha256(path)}
+
+
+def dataset_ids(data_root, split):
+    return [int(i) for i in dataset_manifest(data_root, split)["instructions"]]
 
 
 def _load(path):
@@ -145,6 +152,11 @@ def prepare_worker_retry(root, split, ident):
         backup = attempt_backup(root) / "traces" / trace.name
         backup.parent.mkdir()
         trace.rename(backup)
+        if _load(backup / "codex/run_status.json").get("rate_limited"):
+            for suffix in (".log", "-retry.log"):
+                log = root / ("worker-" + trace.name + suffix)
+                if log.is_file():
+                    shutil.copy2(log, backup.parents[1] / log.name)
         result["prior_trace"] = str(backup.relative_to(root))
     return result
 
@@ -170,7 +182,7 @@ def retry_state(root, prepare=False):
             trace = root / "traces" / (split + "-" + ident)
             if "timeout_seconds" not in plan:
                 limit = _load(trace / "codex/run_status.json").get("wall_time_limit_seconds")
-                if type(limit) is int and 1 <= limit <= 14400:
+                if type(limit) is int and limit >= 0:
                     plan["timeout_seconds"] = limit
             key = ident if len(splits) == 1 else trace.name
             disposition = retry_disposition(trace, ident, plan["max_steps"])
@@ -183,7 +195,7 @@ def retry_state(root, prepare=False):
                 # A host interruption can lose the batch receipt after an episode
                 # finished. Keep the verified export and its actual CLI receipt.
                 status = _load(trace / "codex/run_status.json")
-                workers[key] = {"returncode": status.get("codex_exit_code"),
+                workers[key] = {"returncode": 0 if status.get("rate_limited") else status.get("codex_exit_code"),
                                 "source": "episode_receipt", "export_valid": True}
     if not splits:
         raise ValueError("Empty batch plan")
@@ -249,11 +261,15 @@ def aggregate(root):
     token_partial = False
     worker_errors = False
     tasks = [(split, ident) for split, ids in expected.items() for ident in ids]
-    archives = list((root/"retry-attempts").glob("prior-*"))
+    archived_traces = {}
+    for prior in (root / "retry-attempts").glob("prior-*"):
+        for layer in ("traces", "startup-attempts"):
+            for path in (prior / layer).glob("*"):
+                archived_traces.setdefault(path.name, []).append(path)
     for split, episode_id in tasks:
         path = root / "traces" / (split + "-" + episode_id)
         status = _load(path / "codex" / "run_status.json")
-        previous = [a/layer/path.name for a in archives for layer in ("traces", "startup-attempts")]
+        previous = archived_traces.get(path.name, [])
         usage = attempt_usage(path, previous + [root/"startup-attempts"/path.name])
         summary = _load(path / "summary.json")
         worker = worker_results.get(episode_id if len(expected) == 1 else split + "-" + episode_id, {})

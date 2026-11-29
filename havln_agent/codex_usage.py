@@ -209,6 +209,8 @@ def read_rate_limits(codex_bin="codex", timeout_seconds=12):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
 
 
 def compare_rate_limits(before, after):

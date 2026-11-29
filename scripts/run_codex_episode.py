@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import re
 import shlex
 import signal
 import shutil
@@ -14,6 +15,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 # Executing this script by path does not always place the checkout root on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -21,22 +23,29 @@ from havln_agent.codex_usage import (compare_rate_limits, format_quota_summary, 
                                      summarize_token_usage)
 
 
+RATE_EVENT = re.compile(rb'\s*\{\s*"type"\s*:\s*"(?:error|turn\.failed)"')
 MCP_STARTUP_RETRY = 75
+ACCOUNT_RATE_LIMIT = 76
+RATE_LIMIT_ERROR = re.compile(
+    r"usage.limit.(?:reached|exceeded)|(?:hit|reached) your usage limit|rate.limit(?:ed|.exceeded|.reached)"
+    r"|quota.exceeded|too many requests|\b(?:http(?: status)?|status(?: code)?|unexpected status)[: =]+429\b"
+    r"|\b(?:usageLimitExceeded|rateLimitExceeded|usage_limit_reached)\b"
+    r"|['\"](?:status|status_code|code)['\"]:\s*['\"]?429\b", re.I)
 
 
 PROMPT = """You are the sole navigation agent for ONE HA-VLN episode. Reach the instructed destination without collisions. Use only havln.observe and havln.step. Begin with observe.
 
 Issue one tool call at a time. Use observe() in place, or pass TURN/LOOK actions to observe. Use step for MOVE_FORWARD and final STOP.
 
-Both observe and step return RGB and matching Depth. Inspect the final frame from step directly. Use observe() again for a changed view, a moving person, or a missing image. Identify landmarks, furniture and people in RGB. Check the next step’s full body width in current Depth. Dark is near, bright is far, magenta=invalid. Check left and right clearance, the nearest corner, and the floor ahead. near_body_risk locates the obstacle. swept_clearance_m is the predicted gap to the moving body (negative means overlap). For tight_clearance, realign toward the passage centre and inspect both flanks. Missing or invalid Depth leaves the affected clearance unknown.
+Both observe and step return RGB and matching Depth. Inspect the final frame from step directly. Use observe() again for a changed view, a moving person, or a missing image. Identify landmarks, furniture and people in RGB. Check the next step’s full body width in current Depth. Dark is near, bright is far, magenta=invalid. Check left and right clearance, the nearest corner, and the floor ahead. near_body_risk locates the obstacle. realign_side names the crowded side. swept_clearance_m is the predicted gap to the moving body (negative means overlap). For tight_clearance, realign toward the passage centre. If current RGB-D confirms the right edge is tight and the centre lies to your left, turn left; mirror this for a tight left edge. Use the view returned by the turn to check the new line. Missing or invalid Depth leaves the affected clearance unknown.
 
-On confirmed open straights, favor longer MOVE_FORWARD batches ending before turns, branches or counted landmarks. End the batch before a narrow doorway, stairs, furniture or people. If a turn is needed, turn in place and check both returned images at the new heading. For historical_occupancy, check the indicated side in current RGB-D. For mapped_height_edge, check where the next step will land. For a current obstacle or mapped_clearance_margin, turn toward the centre of the usable passage on the instructed route before the next forward. A missing warning gives no clearance assurance. If forward_blocked_by_depth appears, or RGB-D shows an obstacle leaving too little room for the body, realign or take a wider route. Never squeeze through to test the gap, even without a warning. If forward_clearance_unknown appears, inspect the uncertain area from a useful view before advancing. If unverified_side persists after a low view, realign. At recent_tight_edge, recheck that flank in current RGB-D. At an occluded_side, inspect the hidden flank and re-centre before advancing.
+On confirmed open straights, favor longer MOVE_FORWARD batches ending before turns, branches or counted landmarks. End the batch before a narrow doorway, stairs, furniture or people. If a turn is needed, turn in place and check both returned images at the new heading. For historical_occupancy, check the indicated side in current RGB-D. Use turn_right_deg (negative = left) if it leads toward the instructed passage centre. For turn_to_inspect, turn in place and check the new approach and both flanks in RGB-D before moving. For see_step_inspection, inspect the indicated edge using the requested view. For mapped_height_edge, check where the next step will land. For a current obstacle or mapped_clearance_margin, turn toward the centre of the usable passage on the instructed route before the next forward. A missing warning gives no clearance assurance. If forward_blocked_by_depth appears, or RGB-D shows an obstacle leaving too little room for the body, realign or take a wider route. Never squeeze through to test the gap, even without a warning. If forward_clearance_unknown appears, inspect the uncertain area from a useful view before advancing. If unverified_side persists after a low view, realign. At recent_tight_edge, recheck that flank in current RGB-D. At an occluded_side, inspect the hidden flank and re-centre before advancing.
 
 step_inspection identifies the region to inspect. When look_down_from_level is supplied, use that many LOOK_DOWN actions from level in one observe call. If that view leaves the region hidden, choose a different approach position. Without a requested count, for an unclear near edge or look_down_for_clearance, LOOK_DOWN once and inspect the returned low RGB-D view. Look down again only if it can reveal missing evidence. Restore pitch to 0 with matching LOOK_UP actions, then inspect the returned level view before moving. For CHECK_LOW_CLEARANCE (margin_only), inspect from below or realign. Reuse low-view evidence only while the base stays in place facing the same direction. Every forward step or left/right turn invalidates it.
 
 Use motion_hint after a stall. Do not repeatedly retry a stalled direction. At REVIEW_STALLED_SWEEP, change your approach position to take a wider line. Retry the original line if you see the obstruction move clear. After an unlocalized slide inspect both flanks.
 
-After turns, re-centre early and aim down the usable passage. While still several steps outside a doorway or furniture gap, move to a clear staging position facing its middle. Align with the passage centerline or parallel to the furniture edge. Check both sides in Depth before entry. Do not cut diagonally across a doorway, narrow gap, or furniture corner. Leave side clearance and keep your heading until the whole body has cleared the corner or door frame. In tight areas, take one MOVE_FORWARD, then inspect the returned frame. People can move between views. When passing close, supply their person_box from current RGB. If limbs cross your next step or disappear at its near edge, choose a wider line. Keep a safe gap and keep moving when clear.
+After turns, re-centre early and aim down the usable passage. While still several steps outside a doorway or furniture gap, move to a clear staging position facing its middle. Align with the passage centerline or parallel to the furniture edge. For check_approach, check the nearer edge and stage toward the measured middle while still outside. Check both sides in Depth before entry. Do not cut diagonally across a doorway, narrow gap, or furniture corner. Leave side clearance and keep your heading until the whole body has cleared the corner or door frame. In tight areas, take one MOVE_FORWARD, then inspect the returned frame. People can move between views. When passing close, supply their person_box from current RGB. If limbs cross your next step or disappear at its near edge, choose a wider line. Keep a safe gap and keep moving when clear.
 
 Follow the instruction in order. When a view clearly confirms a new route landmark, crossing or final position, include one short evidence note on your next observe or step call. Tie the visible cue to your position and the route segment it confirms. Omit guesses and repeated cues. At similar openings, identify the specified landmark from the approach before committing to its turn. Seeing the destination across a room confirms its identity. Approach until the instructed stopping relation also holds, then STOP from that stance. Follow landmarks in order. After a detour, use the last confirmed landmark to resume the unfinished segment toward the next unverified landmark. Interpret left/right at the place specified in the route. At a fork, use short turn batches to compare openings before entering. Count repeated landmarks from the specified end. Verify the qualifier, approach direction and preceding route transition before accepting a similar landmark. An inconclusive side look leaves the route direction unchanged. If ROUTE_RECHECK appears, prior_travel_bearing_deg gives the measured direction of prior travel (right positive). commanded_turn_from_prior_deg records only turns issued since that heading. Check the view and continue on the prior line while it fits the instruction. Return to the last confirmed junction if the expected landmark is still missing after checking the route ahead.
 
@@ -187,10 +196,35 @@ def preflight(args, split):
     return 0 if ok else 2
 
 
+def provider_limit(event):
+    return (event.get("type") in ("error", "turn.failed") and
+            bool(RATE_LIMIT_ERROR.search(str(event.get("error") or event.get("message")))))
+
+
+def signal_live_rate_limits(events, signal_path):
+    """Read complete new error events; leave a partially written line for the next poll."""
+    while True:
+        pos = events.tell()
+        line = events.readline()
+        if not line.endswith(b"\n"):
+            events.seek(pos)
+            return
+        # Skip image-bearing tool replies before decoding any JSON.
+        if not RATE_EVENT.match(line):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if provider_limit(event):
+            signal_path.touch()
+
+
 def summarize_codex_events(path):
     """Count events without assuming a fixed Codex JSON event protocol."""
     counts = {}
     malformed = 0
+    limited = False
     with Path(path).open("r", encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
@@ -204,17 +238,35 @@ def summarize_codex_events(path):
                 if not isinstance(kind, str):
                     kind = "UNKNOWN"
                 counts[kind] = counts.get(kind, 0) + 1
+                if kind in ("error", "turn.failed"):
+                    limited = provider_limit(event)
+                elif kind in ("turn.started", "turn.completed", "item.completed"):
+                    limited = False
             except ValueError:
                 malformed += 1
-    return {"events_by_type": counts, "malformed_events": malformed}
+    return {"events_by_type": counts, "malformed_events": malformed, "rate_limited": limited}
 
 
-def run_codex_cli(command, workdir, stdout, stderr, timeout_seconds):
+def run_codex_cli(command, workdir, stdout, stderr, timeout_seconds, rate_signal=None):
     """Bound one CLI process tree, including its stdio Docker MCP child."""
     with subprocess.Popen(command, cwd=workdir, stdout=stdout, stderr=stderr,
                           start_new_session=True) as process:
         try:
-            return process.wait(timeout=timeout_seconds)
+            if rate_signal is None:
+                return process.wait(timeout=timeout_seconds or None)
+            deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
+            with Path(stdout.name).open("rb") as events:
+                while True:
+                    interval = min(5, max(0, deadline - time.monotonic())) if deadline else 5
+                    try:
+                        code = process.wait(timeout=interval)
+                    except subprocess.TimeoutExpired:
+                        signal_live_rate_limits(events, rate_signal)
+                        if deadline and time.monotonic() >= deadline:
+                            raise
+                    else:
+                        signal_live_rate_limits(events, rate_signal)
+                        return code
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
             interrupted = isinstance(error, KeyboardInterrupt)
             reason = ("interrupted by user" if interrupted else
@@ -338,8 +390,8 @@ def main():
     parser.add_argument("--split", choices=("val_seen", "val_unseen", "test"))
     parser.add_argument("--episode-id", required=True, type=int)
     parser.add_argument("--max-steps", type=int, default=128)
-    parser.add_argument("--timeout-seconds", type=int, default=2400,
-                        help="Max total Codex session wall time; 124 on timeout")
+    parser.add_argument("--timeout-seconds", type=int,
+                        help="Optional per-session deadline; 0 is unlimited (Phase 2 default)")
     parser.add_argument("--gpu-id", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--model", default="gpt-6-astra",
@@ -362,14 +414,18 @@ def main():
     parser.add_argument("--no-auto-archive", action="store_true",
                         help="Keep run traces only; do not create diagnostic ZIP")
     parser.add_argument("--startup-retry", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--rate-limit-signal", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--public-instruction", help=argparse.SUPPRESS)
     parser.add_argument("--batch-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--preflight", action="store_true",
                         help="Check Codex/Docker/Habitat without model inference or output files")
     args = parser.parse_args()
     if not 1 <= args.max_steps <= 500 or args.episode_id < 1:
         parser.error("episode-id must be positive and max-steps must be 1..500")
-    if not 1 <= args.timeout_seconds <= 14400:
-        parser.error("timeout-seconds must be 1..14400")
+    if args.timeout_seconds is None:
+        args.timeout_seconds = 0 if args.phase == "phase2" else 2400
+    if args.timeout_seconds < 0:
+        parser.error("timeout-seconds must be nonnegative")
     split = args.split or ("test" if args.phase == "phase2" else "val_seen")
     if (args.phase == "phase2" and split != "test") or (
             args.phase == "phase1" and split == "test"):
@@ -389,7 +445,8 @@ def main():
         parser.error(str(error))
 
     try:
-        instruction = load_episode_instruction(args, split)
+        instruction = (args.public_instruction if args.batch_child and args.public_instruction
+                       else load_episode_instruction(args, split))
     except (OSError, ValueError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired) as error:
         parser.error("Cannot read public episode instruction: " + str(error))
@@ -428,7 +485,7 @@ def main():
                  (staged_dir / "codex_stderr.log").open("w", encoding="utf-8") as stderr:
                 try:
                     exit_code = run_codex_cli(
-                        command, workdir, stdout, stderr, args.timeout_seconds)
+                        command, workdir, stdout, stderr, args.timeout_seconds, args.rate_limit_signal)
                 except OSError as error:
                     stderr.write("Failed to launch Codex: " + str(error) + "\n")
                     exit_code = 127
@@ -475,6 +532,15 @@ def main():
             "habitat_summary": summary,
             "export_valid": bool(summary and summary.get("completed")),
         }
+        limited = run_status["codex_events"]["rate_limited"]
+        if (exit_code not in (0, 124, 130) and not limited and
+                not run_status["codex_events"]["events_by_type"].get("turn.failed")):
+            # Some CLI startup errors appear only on stderr. Never match image/tool text.
+            with (staged_dir / "codex_stderr.log").open("rb") as errors:
+                errors.seek(max(0, errors.seek(0, os.SEEK_END) - 8192))
+                limited = any(RATE_LIMIT_ERROR.search(line) for line in
+                              errors.read().decode(errors="replace").splitlines()[-5:])
+        run_status["rate_limited"] = limited
         retry = (args.batch_child and not args.startup_retry and not trace_exists and
                  startup_failed_before_session(staged_dir, exit_code, warning))
         audit_trace = trace
@@ -537,6 +603,8 @@ def main():
         if not args.batch_child:
             for line in format_quota_summary(usage["quota"]):
                 print(line)
+        if args.batch_child and limited and exit_code not in (124, 130):
+            return ACCOUNT_RATE_LIMIT
         if retry:
             return MCP_STARTUP_RETRY
         return 0 if run_status["success"] and not archive_failed else 2

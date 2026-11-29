@@ -59,6 +59,32 @@ class Phase2MergeTests(unittest.TestCase):
             self.assertEqual(json.loads((output / 'test.json').read_text()),
                              payload)
 
+    def test_full_codex_batch_checks_all_executed_traces_and_packages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            run = root / 'codex'
+            run.mkdir()
+            ids = list(range(1, TOTAL + 1))
+            (run / 'batch_plan.json').write_text(json.dumps(dict(
+                architecture='codex_batch_v1', phase='phase2', selected_ids_by_split={'test': ids},
+                dataset_sha256={'test': 'dataset'})))
+            (run / 'batch_status.json').write_text(json.dumps(dict(
+                architecture='codex_batch_v1', phase='phase2', success=True, completed_episodes=TOTAL)))
+            rows = [dict(episode_id=str(i), actions=['STOP']) for i in ids]
+            (run / 'test.diagnostic.json').write_text(json.dumps(dict(format_version=1, split='test', episodes=rows)))
+            for row in rows:
+                trace = run / 'traces' / ('test-' + row['episode_id'])
+                trace.mkdir(parents=True)
+                (trace / 'result.json').write_text(json.dumps({'row':row}))
+                (trace / 'steps.jsonl').write_text('{"step":0,"action":"STOP"}\n')
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(['--run-dirs',str(run),'--output-dir',str(root/'submission')]), 0)
+            with ZipFile(root/'submission/submission.zip') as package_file:
+                self.assertEqual(json.loads(package_file.read('test.json'))['episodes'], rows)
+            (run/'traces/test-1/steps.jsonl').write_text('{"action":"TURN_LEFT"}\n')
+            with self.assertRaisesRegex(ValueError, 'executed-action log'):
+                read_run(run)
+
     def test_partial_selection_reports_missing_without_package(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

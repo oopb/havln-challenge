@@ -24,7 +24,7 @@ from scripts.run_codex_episode import (preflight, require_mcp_runtime,
                                        summarize_codex_events, run_codex_cli,
                                        require_fresh_container_output,
                                        collect_codex_audit, archive_codex_run)
-from havln_agent.perception import Camera, adapt_observation
+from havln_agent.perception import Camera, Geometry, adapt_observation
 from scripts.run_codex_episode import (build_command, load_episode_instruction, PROMPT, START_PROMPT)
 
 
@@ -449,7 +449,8 @@ class CodexEpisodeTests(unittest.TestCase):
                 mapper.record = dict(observation_id="obs_%06d"%index,quality="RELIABLE",
                     body=[0.,.25*len(env.actions),0.],moved_m=.25,registration={"reference":index-1},
                     front=dict(step_state="OBSERVED_FREE",sweep_contact_m=.279,
-                               margin_risk=len(env.actions)==hazard_at))
+                               margin_contact=(dict(sweep_contact_m=.20,closing=True,sweep_region="left")
+                                               if len(env.actions)==hazard_at else None)))
                 return mapper.record
             mapper.update = update
             ep.mapper = mapper
@@ -808,6 +809,27 @@ class CodexEpisodeTests(unittest.TestCase):
         args["person_box"] = [0.8, 0, 0.2, 1]
         self.assertEqual(attempt()["status"], "TOOL_ERROR")
 
+    def test_early_passage_cue_preserves_single_step_and_reviews_a_long_batch(self):
+        ep = self.controller
+        ep.max_steps = 12
+        approach = dict(action="check_approach",range_m=.75,left_gap_m=.35,right_gap_m=-.02,center_right_deg=-15)
+        with patch.object(Geometry,"approach_cross_section",return_value=approach):
+            self.assertEqual(ep.observe()[0]["opening_alignment"],approach)
+            reply, rgb, depth = ep.step(["MOVE_FORWARD"]*5, return_view=True)
+            self.assertTrue(rgb and depth)
+            self.assertEqual(reply["executed"],["MOVE_FORWARD"])
+            self.assertEqual(reply["status"],"REOBSERVE_FORWARD")
+            self.assertEqual(reply["opening_alignment"],approach)
+            self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"],["MOVE_FORWARD"])
+
+    def test_unclassified_body_risk_takes_precedence_over_approach_hint(self):
+        with patch.object(self.controller, "_forward_risk", return_value={"source":"current_public_depth"}):
+            with patch.object(Geometry, "approach_cross_section") as approach:
+                info = self.controller.observe()[0]
+        self.assertIn("near_body_risk",info)
+        self.assertNotIn("opening_alignment",info)
+        approach.assert_not_called()
+
     def test_aligned_opening_releases_pre_entry_hold(self):
         agent = self.controller
         alignment = dict(action="realign", left_gap_m=0.03, right_gap_m=0.31,
@@ -818,6 +840,111 @@ class CodexEpisodeTests(unittest.TestCase):
             self.assertEqual(self.env.actions, [])
         agent.observe(actions=["TURN_RIGHT"])
         self.assertIn("MOVE_FORWARD", agent.step(["MOVE_FORWARD"])["executed"])
+
+    def test_unboxed_surface_entering_sweep_interrupts_before_motion_until_clear(self):
+        ep = self.controller
+        ep.observe()
+        new = self.env.image()
+        new["depth"][4:9, 8:11] = .20
+        with patch.object(self.env, "get_observations_at", return_value=new):
+            for _ in range(2):
+                reply, rgb, depth = ep.step(["MOVE_FORWARD"] * 2, return_view=True)
+                self.assertEqual(reply["status"], "FORWARD_BLOCKED")
+                self.assertEqual(reply["near_body_risk"]["source"], "same_stance_depth_change")
+                self.assertTrue(rgb and depth)
+                self.assertEqual(self.env.actions, [])
+                pictured = ep.observe()[0]
+                self.assertEqual(pictured["near_body_risk"]["source"], "same_stance_depth_change")
+                self.assertTrue(pictured["forward_blocked_by_depth"])
+        self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+
+    def test_intrusion_requires_measured_background_and_supported_body_overlap(self):
+        old = self.env.image()["depth"]
+        for case in ("invalid", "outside", "noise", "receding", "unchanged"):
+            with self.subTest(case=case):
+                raw = self.env.image()
+                before = old.copy()
+                raw["depth"][4:9, 8:11] = .20
+                if case == "invalid":
+                    before[:] = 0
+                elif case == "outside":
+                    raw["depth"][:] = 1
+                    raw["depth"][4:9, :3] = .28
+                elif case == "noise":
+                    raw["depth"][:] = 1
+                    raw["depth"][::2, 8:11] = .20
+                else:
+                    before[:] = raw["depth"] * (.8 if case == "receding" else 1)
+                g = Geometry(adapt_observation(raw, camera()), camera(), 0)
+                self.assertIsNone(g.new_sweep_intrusion(before))
+
+    def test_historical_flank_and_positive_depth_gap_leave_single_step_advisory(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        front = dict(step_state="BLOCKED", obstacle_source="history", first_contact_kind="occupancy",
+                     sweep_region="left", sweep_contact_m=0., history_ahead=None)
+        ep.mapper = SimpleNamespace(record=dict(observation_id=ep.current_id, quality="RELIABLE",
+                                                cell_m=.05, front=front))
+        g = Geometry(ep.current, ep.camera, 0.)
+        patch_info = dict(region="right_edge", nearest_forward_m=.30, swept_clearance_m=.025)
+        live = dict(next_step_prediction="tight_clearance", affected_regions=[patch_info])
+        self.assertIsNone(ep._forward_warning(include_margin=True))
+        self.assertEqual(ep._forward_risk(g, live, None), live)
+        front["history_ahead"] = dict(sweep_region="right", sweep_contact_m=.19, obstacle_source="history",
+                                      first_contact_kind="occupancy")
+        self.assertEqual(ep._forward_warning(include_margin=True)["sweep_region"], "right")
+        self.assertEqual(ep._forward_risk(g, live, None), live)
+        for side, z in (("left_edge", .30), ("right_edge", .19), ("right_edge", .39)):
+            patch_info.update(region=side, nearest_forward_m=z)
+            self.assertEqual(ep._forward_risk(g, live, None), live)
+
+    def test_single_flank_warning_in_returned_view_gets_one_signed_turn(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        front = dict(step_state="BLOCKED", first_contact_kind="occupancy", obstacle_source="history",
+                     sweep_region="right", sweep_contact_m=.12)
+        ep.mapper = SimpleNamespace(record=dict(observation_id=ep.current_id,quality="RELIABLE",front=front),
+                                    summary=lambda:None,margin=.02,flank_turn_advice=Mock(return_value=dict(response="align_left_to_passage_center",
+                                                                            turn_right_deg=-2*ep.camera.turn_angle)))
+        info = ep._observation_payload()[0]
+        self.assertEqual(info["forward_warning"]["turn_right_deg"],-2*ep.camera.turn_angle)
+        self.assertEqual(info["forward_warning"]["response"],"align_left_to_passage_center")
+        self.assertNotIn("step_inspection",info)
+        self.assertFalse(self.env.actions)
+        ep.mapper.record["quality"] = "LOST"
+        self.assertNotIn("forward_warning",ep._observation_payload()[0])
+        ep.mapper.flank_turn_advice.assert_called_once()
+
+    def test_hidden_mapped_flank_uses_current_opening_or_same_stance_view(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        front = dict(step_state="BLOCKED", first_contact_kind="occupancy", obstacle_source="history",
+                     sweep_region="right", sweep_contact_m=.12, history_probe_camera_m=[.07,.4,.2])
+        ep.mapper = SimpleNamespace(record=dict(observation_id=ep.current_id, quality="RELIABLE",
+                                                cell_m=.05, front=front), margin=.02, summary=lambda: None,
+                                    flank_turn_advice=lambda warning:None)
+        def pictured(opening=None):
+            with patch.object(Geometry, "opening_alignment", return_value=opening):
+                return ep._observation_payload()[0]
+        info = pictured()
+        cue = info["step_inspection"]
+        self.assertEqual(cue["region"], "mapped_right")
+        self.assertEqual(cue["look_down_from_level"], 2)
+        self.assertNotIn("forward_blocked_by_depth", info)
+        opening = dict(action="realign", left_gap_m=.20, right_gap_m=.01, normal_right_deg=0)
+        info = pictured(opening)
+        self.assertEqual(info["forward_warning"]["response"], "align_left_to_passage_center")
+        self.assertNotIn("step_inspection", info)
+        self.assertEqual(pictured(dict(opening, left_gap_m=.01, right_gap_m=.20))["step_inspection"], cue)
+        ep._low_view_depth = (-45., np.ones_like(ep.current.depth))
+        self.assertNotIn("step_inspection", pictured())
+        ep._low_view_depth = (-45., np.zeros_like(ep.current.depth))
+        self.assertEqual(pictured()["step_inspection"]["action"], "inspect_from_new_position")
+        ep._low_view_depth = None
+        front["history_probe_camera_m"] = [.07,0.,.2]
+        self.assertNotIn("step_inspection", pictured())
+        ep.mapper.record["quality"] = "LOST"
+        self.assertNotIn("forward_warning", pictured())
 
     def test_sideways_slide_with_almost_full_forward_progress_stops_batch(self):
         agent = self.controller
@@ -1090,6 +1217,31 @@ class CodexEpisodeTests(unittest.TestCase):
                                                   {"base_elevation_m": 0.}, -.02, .25))
         self.assertIsNone(ep.planar_drift_sample({}, {}, .02, .25))
 
+    def test_lost_map_rechecks_last_measured_step_locally_once(self):
+        ep = self.controller
+        ep.spatial_mode, ep.max_steps = "active", 20
+        mapper = SimpleNamespace(record={},frame=None,summary=lambda:None)
+        def update(rgb,depth,index,stamp):
+            mapper.frame = SimpleNamespace(index=index)
+            mapper.record = dict(observation_id="obs_%06d"%index,quality="LOST",body=None)
+            return mapper.record
+        mapper.update = update
+        mapper.adjacent_level_motion = lambda before: np.array([0.,.03])
+        mapper.local_retry_pose = Mock(return_value=(np.array([0.,.03]),[0.,.03,15.]))
+        ep.mapper = mapper
+        ep.observe()
+        self.assertEqual(ep.step(["MOVE_FORWARD"])["status"],"LOW_FORWARD_PROGRESS")
+        before, after, measured = ep._stall_frames
+        ep.observe(actions=["TURN_RIGHT"])
+        r = ep.step(["MOVE_FORWARD"])
+        self.assertEqual((r["status"],r["executed"]),("REVIEW_STALLED_SWEEP",[]))
+        self.assertEqual(r["motion_hint"]["source"],"local_rgbd")
+        mapper.local_retry_pose.assert_called_once_with(before,after,measured)
+        mapper.adjacent_level_motion = lambda before: np.array([0.,.25])
+        self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"],["MOVE_FORWARD"])
+        self.assertIsNone(ep._stall_frames)
+        self.assertIsNone(mapper.record["body"])
+
     def test_verified_local_slide_stops_batch_even_when_map_is_lost(self):
         ep = self.controller
         ep.spatial_mode = "active"
@@ -1116,7 +1268,9 @@ class CodexEpisodeTests(unittest.TestCase):
         query = lambda: ep.map_query("query_local_map", {"candidates": True})[0]
         self.assertEqual(query()["after_slide"], dict(last_lateral_right_m=-.06, measured_flank_gaps_m={}))
         mapper.adjacent_level_motion = lambda before: np.array([0., .25])
-        ep.step(["MOVE_FORWARD"])
+        mapper.local_retry_pose = Mock(side_effect=RuntimeError("registration unavailable"))
+        with self.assertLogs("havln_agent.codex_episode", level="WARNING"):
+            self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
         self.assertNotIn("after_slide", query())
         self.assertFalse(ep._junctions)
         self.assertIsNone(mapper.record["body"])
@@ -1124,7 +1278,8 @@ class CodexEpisodeTests(unittest.TestCase):
     def test_endpoint_margin_is_visible_advice_only_on_reliable_observations(self):
         ep = self.controller
         ep.spatial_mode = "active"
-        front = dict(step_state="UNKNOWN", margin_risk=True, sweep_contact_m=.256, sweep_region="left")
+        front = dict(step_state="UNKNOWN", margin_risk=True, sweep_contact_m=1.36, sweep_region="right",
+                     margin_contact=dict(sweep_contact_m=0., closing=True, sweep_region="left"))
         mapper = SimpleNamespace(record={}, margin=.02, summary=lambda: None)
         def update(rgb, depth, index, stamp):
             mapper.record = dict(observation_id="obs_%06d" % index, quality="RELIABLE", front=front)
@@ -1138,9 +1293,10 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(view["forward_warning"]["response"], "realign_to_passage_center")
         self.assertIsNone(ep._forward_warning())
         self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
-        front["sweep_contact_m"] = .29
+        self.assertEqual(view["forward_warning"]["estimated_sweep_entry_m"], 0.)
+        front["margin_contact"]["closing"] = False
         self.assertIsNone(ep._forward_warning(include_margin=True))
-        front["sweep_contact_m"] = .256
+        front["margin_contact"]["closing"] = True
         mapper.record["quality"] = "LOST"
         self.assertIsNone(ep._forward_warning(include_margin=True))
 
@@ -1568,7 +1724,7 @@ class CodexEpisodeTests(unittest.TestCase):
         ep.spatial_mode = "active"
         ep.mapper = SimpleNamespace(record=dict(observation_id=ep.current_id, measured_path_m=.01,
                                     quality="RELIABLE", body=[0., 0., 30.]))
-        ep._recent_stalls = [(0, 0., (np.zeros(2), 15., 0., np.zeros(2)))]
+        ep._recent_stalls = [(0, 0., (np.zeros(2), 15., 0., np.zeros(2), None))]
         self.assertEqual(ep._motion_hint(())["recent_stall_directions_deg"], [-15.])
         self.assertNotIn("similar_stalled_approach", ep._motion_hint(()))
         self.assertIn("similar_stalled_approach", ep._motion_hint((), live_risk=True))
@@ -1588,12 +1744,57 @@ class CodexEpisodeTests(unittest.TestCase):
         ep.mapper.record["quality"] = "LOST"
         self.assertIsNone(ep._motion_hint(()))
 
+    def test_clean_forward_retires_only_a_traversed_failed_route(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        origin = np.zeros(2)
+        mapper = SimpleNamespace(record={},summary=lambda:None)
+        def update(rgb,depth,index,stamp):
+            mapper.record = dict(observation_id="obs_%06d"%index, quality="RELIABLE",
+                                 body=[0.,.25*len(self.env.actions),0.], cell_m=.05,
+                                 moved_m=.25, base_elevation_m=0., measured_path_m=.25*len(self.env.actions),
+                                 registration={"reference":index-1}, front={"step_state":"UNKNOWN"})
+            return mapper.record
+        ep.mapper = mapper
+        mapper.update = update
+        ep.observe()
+        ep._recent_stalls = [(0,0.,(origin,90.,0.,origin,0.)),(1,0.,(origin,0.,0.,origin,0.))]
+        interruption,progress = ep._atomic("MOVE_FORWARD","test","codex")
+        self.assertIsNone(interruption)
+        self.assertAlmostEqual(progress,.25)
+        self.assertEqual([stall[0] for stall in ep._recent_stalls],[0])
+
+    def test_motion_only_retry_uses_untraveled_sweep_and_same_floor_on_return(self):
+        ep = self.controller
+        ep.spatial_mode = "active"
+        ep.actions = ["MOVE_FORWARD", "TURN_RIGHT"]
+        ep._recent_stalls = [(0,0.,(np.array([0.,.03]),0.,.03,np.zeros(2),.1))]
+        record = dict(observation_id=ep.current_id, measured_path_m=.80, base_elevation_m=.1,
+                      quality="RELIABLE", body=[0.,.03,15.], cell_m=.05)
+        ep.mapper = SimpleNamespace(record=record)
+        def check():
+            return (ep._motion_hint((),latest_only=True) or {})
+        self.assertEqual(check()["last_local_motion_m"],dict(forward=.03,right=0.))
+        record["body"][2] = 90.
+        self.assertNotIn("similar_stalled_approach",check())
+        record["body"] = [.22,.03,0.]
+        self.assertNotIn("similar_stalled_approach",check())
+        record["body"] = [0.,.03,0.]
+        record["base_elevation_m"] = .30
+        self.assertNotIn("similar_stalled_approach",check())
+        record["base_elevation_m"] = .1
+        record["map_consistency"] = {"state":"CONFLICT"}
+        self.assertNotIn("similar_stalled_approach",check())
+        record.pop("map_consistency")
+        ep.actions.extend(["TURN_LEFT"]*17)
+        self.assertNotIn("similar_stalled_approach",check())
+
     def test_overlapping_stall_uses_pictured_flank_without_promoting_history(self):
         ep = self.controller
         ep.spatial_mode = "active"
         ep.mapper = SimpleNamespace(record=dict(observation_id=ep.current_id, measured_path_m=0.,
                                     quality="RELIABLE", body=[0., 0., 0.]), summary=lambda: None)
-        ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2)))]
+        ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2), None))]
         ep.current.depth[4:9, 9:12] = .2
         hint = ep._observation_payload()[0]["motion_hint"]
         self.assertLess(hint["current_sweep_gap_m"]["right_edge"], 0.)
@@ -1617,7 +1818,7 @@ class CodexEpisodeTests(unittest.TestCase):
         mapper.update = update
         ep.mapper = mapper
         ep.observe()
-        ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2)))]
+        ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2), None))]
         ep.actions.append("MOVE_FORWARD")
         reply, rgb, depth = ep.step(["MOVE_FORWARD", "MOVE_FORWARD"], return_view=True)
         self.assertEqual(reply["status"], "REVIEW_STALLED_SWEEP")
@@ -1628,7 +1829,7 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertEqual(ep.step(["MOVE_FORWARD"])["status"], "REOBSERVE_FORWARD")
 
     def test_stall_review_uses_refreshed_frame_and_requires_continuous_registration(self):
-        for case in ("cleared", "relocalized", "lost"):
+        for case in ("unknown", "relocalized", "lost", "verified_loop"):
             with self.subTest(case=case):
                 ep = CodexEpisode(FakeHabitat(), camera(), "1", "test", 4,
                                   Path(self.tempdir.name) / case)
@@ -1641,17 +1842,30 @@ class CodexEpisodeTests(unittest.TestCase):
                                          body=[0., 0., 0.], moved_m=0.,
                                          registration=dict(reference=index-1),
                                          front=dict(step_state="BLOCKED", obstacle_source="history"))
-                    if current and case == "cleared":
+                    if current and case == "unknown":
                         mapper.record["front"] = dict(step_state="UNKNOWN")
-                    if current and case == "relocalized":
+                    if current and case in ("relocalized", "verified_loop"):
                         mapper.record["registration"]["matched_key"] = 0
+                        mapper.record["registration"]["adjacent_sweep_agrees"] = case == "verified_loop"
+                        mapper.record["front"]["sweep_contact_m"] = .05
                     return mapper.record
                 mapper.update = update
                 ep.mapper = mapper
                 ep.observe()
-                ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2)))]
+                ep._recent_stalls = [(0, 0., (np.zeros(2), 0., 0., np.zeros(2), None))]
                 ep.actions.append("MOVE_FORWARD")
                 reply = ep.step(["MOVE_FORWARD"])
+                if case == "unknown":
+                    self.assertEqual(reply["status"], "REVIEW_STALLED_SWEEP")
+                    self.assertEqual(reply["motion_hint"]["similar_stalled_approach"], "change_approach_position")
+                    self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+                    continue
+                if case == "verified_loop":
+                    self.assertEqual(reply["status"], "REVIEW_STALLED_SWEEP")
+                    self.assertEqual(ep.step(["MOVE_FORWARD"])["status"], "REVIEW_STALLED_SWEEP")
+                    with patch.object(Geometry, "sweep_base_inspection", return_value=None):
+                        self.assertEqual(ep.step(["MOVE_FORWARD"])["executed"], ["MOVE_FORWARD"])
+                    continue
                 self.assertEqual(reply["executed"], ["MOVE_FORWARD"])
                 self.assertIsNone(ep._reviewed_stall)
 

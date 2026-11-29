@@ -98,10 +98,10 @@ def corridor(grid, labels, center, direction, radius, limit, step, margin, *, ed
     distance = np.linalg.norm(np.maximum(np.maximum(hit_lo,-hit_hi),0),axis=1)
     obstacles = ((state==2)|(state==3)) & (t<=limit)
     obstacle_distance = first(obstacles,distance)
-    def contact_evidence(mask):
+    def contact_evidence(mask, travel_values):
         # Distance, flank, surface type and provenance refer to the same contact.
-        travel = first(mask,t)
-        cells = mask & np.isclose(t,travel,rtol=0,atol=1e-7)
+        travel = first(mask,travel_values)
+        cells = mask & np.isclose(travel_values,travel,rtol=0,atol=1e-7)
         # At equal sweep entry, describe the measured hazard's own flank.
         # Merging an old cell on the opposite flank can falsely close a gap.
         if np.any(cells & (state==5)):
@@ -124,30 +124,61 @@ def corridor(grid, labels, center, direction, radius, limit, step, margin, *, ed
             region = "both_sides"
         else:
             region = "center"
-        return dict(sweep_region=region, sweep_contact_m=round(travel,3),
+        evidence = dict(sweep_region=region, sweep_contact_m=round(travel,3),
                     first_contact_kind=("height_edge" if np.any(state[cells]==5) else
                                         "dynamic" if np.any(state[cells]==3) else "occupancy"),
                     obstacle_source="current_view" if current[cells].any() else "history")
+        if (travel_values is t and region in ("left","right") and 0 < travel <= step and np.count_nonzero(cells)==1
+                and evidence["first_contact_kind"]=="occupancy" and evidence["obstacle_source"]=="history"):
+            i = np.flatnonzero(cells)[0]
+            ix,iz = grid.indices(center+lo[i]+grid.cell/2)
+            if grid.hits[iz,ix]>=2:
+                evidence["_history_cell"] = (int(ix),int(iz))
+        return evidence
     source = {}
-    if hit<=max(limit,step+margin):
+    margin_t = _contact(hit_lo,hit_hi,direction,radius+margin)
+    margin_cells = (state>=2) & (margin_t<=step) & (hit>step)
+    if hit<=max(limit,step+margin) or margin_cells.any():
         recent = getattr(grid,"current_hits",None)
         current = np.zeros_like(state,bool)
         if recent is not None:
             iz,ix = z.ravel()[unconfirmed],x.ravel()[unconfirmed]
             inside = (ix>=0)&(ix<grid.n)&(iz>=0)&(iz<grid.n)
             current[inside] = recent[iz[inside],ix[inside]]
-        source = contact_evidence(state>=2)
+    if hit<=max(limit,step+margin):
+        source = contact_evidence(state>=2,t)
         source.pop("sweep_contact_m")
         # A stale cell can precede a live obstacle in the very same atomic sweep.
         verified = (state>=2)&(current|(state==3)|(state==5))&(t<=step)
-        if source["obstacle_source"]=="history" and source["first_contact_kind"]=="occupancy" and verified.any():
-            source["step_hazard"] = contact_evidence(verified)
+        if source["obstacle_source"]=="history" and source["first_contact_kind"]=="occupancy":
+            if verified.any():
+                source["step_hazard"] = contact_evidence(verified,t)
+            elif hit<=1e-7:
+                # Keep the raw first contact for diagnostics. For the next move,
+                # prefer cells newly entered, then overlapping cells we approach.
+                ahead = (state==2)&(t>1e-7)&(t<=step)
+                if not ahead.any():
+                    nearest = np.clip(np.zeros(2),hit_lo,hit_hi)
+                    ahead = (state==2)&(t<=1e-7)&(nearest@direction>1e-7)
+                source["history_ahead"] = contact_evidence(ahead,t) if ahead.any() else None
     dyn = first((state==3)&(t<=limit),distance)
-    margin_hit = first(state>=2,_contact(hit_lo,hit_hi,direction,radius+margin))
+    if margin_cells.any():
+        closing = margin_cells.copy()
+        if np.any(margin_cells & (margin_t == 0)):
+            # Adjacent squares of a straight wall must not look like successive
+            # intrusions while the base moves parallel to it or pulls away.
+            side = np.sign((hit_lo + hit_hi) @ lateral)
+            for flank in np.unique(side[margin_cells & (margin_t == 0)]):
+                same = margin_cells & (side == flank)
+                gap = distance[same].min()
+                closing[same] = _contact(hit_lo[same],hit_hi[same],direction,gap-1e-7) <= step
+        approaching = bool(closing.any())
+        contact = contact_evidence(closing if approaching else margin_cells,margin_t)
+        source["margin_contact"] = dict(contact, closing=approaching)
     return dict(state=status(limit),step_state=status(step),free_m=round(free,3),
                 obstacle_m=round(obstacle_distance,3) if np.isfinite(obstacle_distance) else None,
                 sweep_contact_m=reported(hit),dynamic_m=round(dyn,3) if np.isfinite(dyn) else None,
-                height_edge_within_step=bool(edge<=step), margin_risk=bool(hit>step and margin_hit<=step),observed_width_m=width,
+                height_edge_within_step=bool(edge<=step), margin_risk=bool(margin_cells.any()),observed_width_m=width,
                 unknown=bool(unseen<=limit),**source)
 
 

@@ -135,6 +135,103 @@ class CodexBatchTests(unittest.TestCase):
             self.assertEqual(results[key]["first_attempt"]["returncode"], MCP_STARTUP_RETRY)
             self.assertEqual(results[key]["log_file"], f"worker-{key}-retry.log")
 
+    def test_rate_limit_waits_and_retries_without_spending_normal_retry(self):
+        from scripts.run_codex_episode import ACCOUNT_RATE_LIMIT
+
+        now = [1000.]
+        calls = []
+        pauses = []
+        codes = iter([ACCOUNT_RATE_LIMIT, ACCOUNT_RATE_LIMIT, 2, 0, 0])
+        def worker(cmd, **kwargs):
+            calls.append(cmd)
+            process = unittest.mock.MagicMock()
+            process.__enter__.return_value.wait.return_value = next(codes)
+            return process
+
+        def sleep(seconds):
+            pauses.append(seconds)
+            now[0] += seconds
+
+        with tempfile.TemporaryDirectory() as work:
+            args = SimpleNamespace(gpu_ids=[0], batch=1, docker_bin="docker", codex_bin="codex",
+                                   container="test", output_dir=work,
+                                   quota_before={"limits":{"codex":{"primary":{
+                                       "remaining_percent":0,"resets_at":1019}}}})
+            with patch("scripts.run_codex_batch.build_child_command", side_effect=lambda a,s,i,g:[str(i)]), \
+                 patch("scripts.run_codex_batch.subprocess.Popen", side_effect=worker), \
+                 patch("scripts.run_codex_batch.subprocess.run"), \
+                 patch("scripts.run_codex_batch.read_rate_limits", return_value={}), \
+                 patch("scripts.run_codex_batch._docker", return_value=SimpleNamespace(stdout='{"reason":"incomplete"}')), \
+                 patch("scripts.run_codex_batch.time.time", side_effect=lambda:now[0]), \
+                 patch("scripts.run_codex_batch.time.monotonic", side_effect=lambda:now[0]), \
+                 patch("scripts.run_codex_batch.time.sleep", side_effect=sleep):
+                result = run_batch(args, [("test",1),("test",2)], work)
+            self.assertEqual(calls, [["1"],["1"],["1"],["2"],["1","--startup-retry"]])
+            self.assertEqual(pauses, [20,60,120])
+            self.assertTrue(all(r["returncode"] == 0 for r in result.values()))
+
+    def test_phase2_session_deadline_defaults_to_unlimited_and_respects_override(self):
+        from scripts.run_codex_episode import run_codex_cli
+        import sys
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            cmd = [sys.executable, "-c",
+                   "print('{\"type\":\"error\",\"message\":\"429 Too Many Requests\"}')"]
+            with (root/'events').open('w') as out, (root/'stderr').open('w') as err:
+                self.assertEqual(run_codex_cli(cmd, work, out, err, 0, root/'signal'), 0)
+            self.assertTrue((root/'signal').is_file())
+        with patch("scripts.run_codex_batch.discover_ids", return_value=[1]), \
+             patch("scripts.run_codex_batch.preflight") as check:
+            for options, expected in (([],0), (["--timeout-seconds","10"],10),
+                                      (["--phase","phase1"],2400)):
+                self.assertEqual(main(["--preflight","--output-dir","/output"] + options),0)
+                self.assertEqual(check.call_args.args[0].timeout_seconds,expected)
+
+    def test_live_quota_notice_while_cli_recovers_does_not_restart_episode(self):
+        with tempfile.TemporaryDirectory() as work:
+            args = SimpleNamespace(gpu_ids=[0], batch=1, docker_bin="docker", codex_bin="codex",
+                                   container="test", output_dir=work)
+            starts, now = [], [0.]
+            def worker(cmd, **kwargs):
+                starts.append((cmd[0],now[0]))
+                if cmd == ["1"]:
+                    args.rate_signal.touch()
+                process = unittest.mock.MagicMock()
+                process.__enter__.return_value.wait.return_value = 0
+                return process
+
+            def sleep(seconds):
+                now[0] += seconds
+
+            with patch("scripts.run_codex_batch.build_child_command", side_effect=lambda a,s,i,g:[str(i)]), \
+                 patch("scripts.run_codex_batch.subprocess.Popen", side_effect=worker), \
+                 patch("scripts.run_codex_batch.subprocess.run"), \
+                 patch("scripts.run_codex_batch.read_rate_limits", return_value={}), \
+                 patch("scripts.run_codex_batch.time.monotonic", side_effect=lambda:now[0]), \
+                 patch("scripts.run_codex_batch.time.sleep", side_effect=sleep):
+                result = run_batch(args, [("test",1),("test",2)], work)
+            self.assertEqual(starts, [("1",0),("2",60)])
+            self.assertEqual(len(result), 2)
+
+    def test_cli_rate_limit_only_from_provider_errors(self):
+        from scripts.run_codex_episode import signal_live_rate_limits, summarize_codex_events
+        with tempfile.TemporaryDirectory() as work:
+            events, signal = Path(work)/"events", Path(work)/"signal"
+            events.write_bytes(b'{"type":"item.completed","item":{"text":"429 Too Many Requests"}}\n'
+                               b'{"type":"error","message":"Connection failed: error sending request"}\n'
+                               b'{"type":"error","message":"status: 429 Too Many Requests"')
+            with events.open("rb") as stream:
+                signal_live_rate_limits(stream, signal)
+                self.assertFalse(signal.exists())
+                with events.open("ab") as out:
+                    out.write(b'}\n')
+                signal_live_rate_limits(stream, signal)
+                self.assertTrue(signal.exists())
+            self.assertTrue(summarize_codex_events(events)["rate_limited"])
+            with events.open("ab") as out:
+                out.write(b'{"type":"turn.completed"}\n')
+            self.assertFalse(summarize_codex_events(events)["rate_limited"])
+
     def test_original_ids_are_unique_deterministic_and_bounds_checked(self):
         ids = list(range(1, 3409))
         self.assertEqual(select_ids(ids, 100, 3), [100, 101, 102])

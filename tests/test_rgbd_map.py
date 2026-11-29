@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -349,6 +350,94 @@ class GeometryTests(unittest.TestCase):
         depth[abs(world_y-CAM.camera_height)>.005] = 0
         self.assertIsNone(RGBDFrame(rgb,depth,CAM,.2,5.,1).floor_pitch)
 
+    def test_local_retry_pose_requires_consensus_at_body_and_forward_tip(self):
+        m = SpatialMemory.__new__(SpatialMemory)
+        before, after, current = [SimpleNamespace(index=i) for i in (7,8,15)]
+        m.frame, m.index, m.cam, m.grid = current, 15, CAM, SimpleNamespace(cell=.05)
+        poses = {7:pose(), 8:pose(z=.03), 15:pose(z=.03,yaw=15)}
+        def match(a,b,**kwargs):
+            return np.linalg.inv(poses[b.index]) @ poses[a.index], {}
+        m.vo = SimpleNamespace(match=match)
+        stop, body = m.local_retry_pose(before,after,(0.,.03))
+        np.testing.assert_allclose(stop,[0.,.03],atol=1e-8)
+        np.testing.assert_allclose(body,[0.,.03,15.],atol=1e-8)
+        self.assertIsNone(m.local_retry_pose(before,after,(0.,.20)))
+        m.vo.match = lambda a,b,**kw: (pose(yaw=15),{}) if a is after else match(a,b)
+        self.assertIsNone(m.local_retry_pose(before,after,(0.,.03)))
+        m.vo.match = lambda a,b,**kw: (None,{})
+        self.assertIsNone(m.local_retry_pose(before,after,(0.,.03)))
+
+    def test_turn_away_requires_one_observed_full_body_sweep(self):
+        m = SpatialMemory(CAM,CFG)
+        m.quality = "RELIABLE"
+        for side,sign in (("right",1),("left",-1)):
+            m.pose = pose(x=sign*.015)
+            m.raster = np.ones_like(m.grid.hits)
+            m.raster[104,102 if sign==1 else 97] = 2
+            w = dict(evidence="historical_occupancy",sweep_region=side,estimated_sweep_entry_m=.15)
+            self.assertEqual(m.observed_turn_from_flank(w),-sign * CAM.turn_angle)
+            m.raster[104,99 if sign==1 else 100] = 0
+            self.assertIsNone(m.observed_turn_from_flank(w))
+            m.raster[:] = 1
+            self.assertIsNone(m.observed_turn_from_flank(w))
+
+    def test_wider_turn_requires_measured_clearance_and_consistent_history(self):
+        m = SpatialMemory(CAM,CFG)
+        m.quality = "RELIABLE"
+        for side,sign,ix in (("right",1,101),("left",-1,98)):
+            m.pose = pose(x=sign*.015)
+            m.raster = np.ones_like(m.grid.hits)
+            m.raster[104,ix] = 2
+            w = dict(evidence="historical_occupancy",sweep_region=side,estimated_sweep_entry_m=.106)
+            self.assertEqual(m.local(-sign*15,.25)["step_state"],"BLOCKED")
+            self.assertEqual(m.observed_turn_from_flank(w),-sign*30)
+            m.grid.consistency = {"state":"CONFLICT"}
+            m.record["map_consistency"] = {"state":"NOT_COMPARED"}  # Duplicate frame after conflict.
+            self.assertIsNone(m.observed_turn_from_flank(w))
+            m.grid.consistency = {"state":"CONSISTENT"}
+            for state in (0,2,3,17):
+                m.raster[104,97 if sign==1 else 102] = state
+                self.assertIsNone(m.observed_turn_from_flank(w))
+
+    def test_missing_or_parallel_margin_at_one_turn_does_not_request_two(self):
+        m = SpatialMemory(CAM,CFG)
+        m.pose, m.quality = pose(), "RELIABLE"
+        w = dict(evidence="historical_occupancy",sweep_region="right",estimated_sweep_entry_m=.15)
+        for state,margin in (("UNKNOWN",False),("OBSERVED_FREE",True)):
+            with patch.object(m,"local",return_value=dict(step_state=state,margin_risk=margin,
+                              height_edge_within_step=False,margin_contact={"closing":False})) as query:
+                self.assertIsNone(m.observed_turn_from_flank(w))
+                query.assert_called_once_with(-CAM.turn_angle,CAM.forward_step)
+
+    def test_old_start_overlap_can_select_a_view_without_releasing_a_step(self):
+        m = SpatialMemory(CAM,CFG)
+        m.pose, m.quality = pose(), "RELIABLE"
+        w = dict(evidence="historical_occupancy",sweep_region="right",estimated_sweep_entry_m=0.)
+        toward = dict(step_state="BLOCKED",height_edge_within_step=False,margin_risk=False,
+                      sweep_region="right",sweep_contact_m=.08,obstacle_source="history")
+        initial = dict(toward, sweep_contact_m=0., history_ahead=None)
+        for extra,expected in (({}, -30), ({"dynamic_m":.03}, None),
+                               ({"height_edge_within_step":True},None), ({"step_hazard":toward}, None)):
+            with patch.object(m,"local",side_effect=lambda a,s: dict(initial,**extra) if a==-30 else toward):
+                advice = m.flank_turn_advice(w)
+                self.assertEqual(advice, None if expected is None else
+                                 dict(response="turn_to_inspect",turn_right_deg=expected))
+                self.assertIsNone(m.observed_turn_from_flank(w))
+
+    def test_uncertain_turn_requires_old_margin_on_warned_side(self):
+        m = SpatialMemory(CAM,CFG)
+        m.pose, m.quality = pose(), "RELIABLE"
+        w = dict(evidence="historical_occupancy", sweep_region="left", estimated_sweep_entry_m=.12)
+        blocked = dict(step_state="BLOCKED", sweep_contact_m=.08, sweep_region="left",
+                       height_edge_within_step=False, margin_risk=False)
+        for side, source, expected in (("left","history",30), ("right","history",None),
+                                       ("left","current_view",None)):
+            margin = dict(closing=True,obstacle_source=source,sweep_region=side,first_contact_kind="occupancy")
+            wider = dict(step_state="OBSERVED_FREE",height_edge_within_step=False,margin_risk=True,margin_contact=margin)
+            with patch.object(m, "local", side_effect=lambda angle, dist: wider if angle==30 else blocked):
+                self.assertEqual(m.flank_turn_advice(w), None if expected is None else
+                                 dict(response="turn_to_inspect",turn_right_deg=expected))
+
     def test_contact_source_follows_sweep_entry_and_keeps_live_hazard(self):
         g = RollingGrid(10,.05,3.)
         labels = np.zeros_like(g.hits)
@@ -360,6 +449,69 @@ class GeometryTests(unittest.TestCase):
         self.assertAlmostEqual(view["sweep_contact_m"],.15)
         self.assertEqual(view["step_hazard"]["obstacle_source"],"current_view")
         self.assertEqual(view["step_hazard"]["sweep_region"],"right")
+
+    def test_margin_has_its_own_contact_and_ignores_parallel_or_receding_wall(self):
+        grid = RollingGrid(10,.05,3.)
+        labels = np.ones_like(grid.hits)
+        labels[101,97] = labels[120,102] = 2
+        grid.current_hits = np.zeros_like(grid.visited)
+        grid.current_hits[120,102] = True
+        center = np.array([.01,.015])
+        def query(direction):
+            return grid.corridor(labels,center,np.array(direction),.10,2.,margin=.02)
+        front = query([0.,1.])
+        self.assertEqual((front["sweep_region"],front["obstacle_source"]),("right","current_view"))
+        self.assertGreater(front["sweep_contact_m"],.25)
+        self.assertEqual(front["margin_contact"],dict(sweep_region="left",sweep_contact_m=0.,
+                         first_contact_kind="occupancy",obstacle_source="history",closing=True))
+        labels[:,97] = 2
+        self.assertFalse(query([0.,1.])["margin_contact"]["closing"])
+        self.assertFalse(query([1.,0.])["margin_contact"]["closing"])
+        labels[103,102] = 2
+        self.assertEqual(query([0.,1.])["step_state"],"BLOCKED")
+        self.assertNotIn("margin_contact",query([0.,1.]))
+
+    def test_starting_overlap_does_not_hide_which_flank_the_step_enters(self):
+        g = RollingGrid(10,.05,3.)
+        labels = np.ones_like(g.hits)
+        labels[99,98] = 2  # Behind the base, on the left.
+        def front():
+            return g.corridor(labels,np.zeros(2),np.array([0.,1.]),.10,1.)
+        self.assertEqual(front()["sweep_contact_m"],0.)
+        self.assertIsNone(front()["history_ahead"])
+        labels[104,101] = 2
+        ahead = front()["history_ahead"]
+        self.assertEqual(ahead["sweep_region"],"right")
+        self.assertTrue(0 < ahead["sweep_contact_m"] < .25)
+        labels[104,101] = 3
+        self.assertEqual(front()["step_hazard"]["first_contact_kind"],"dynamic")
+        labels[104,101] = 1
+        labels[101,101] = 2  # A contact ahead of centre closes even at zero entry.
+        self.assertEqual(front()["history_ahead"]["sweep_region"],"right")
+
+    def test_historical_probe_uses_rotated_camera_and_measured_elevation(self):
+        m = SpatialMemory(CAM,CFG)
+        m.pose = pose(yaw=90)
+        m.pose[1,3] = .25
+        m.quality = "RELIABLE"
+        m.raster = np.ones_like(m.grid.hits)
+        m.raster[98,104] = 2
+        m.grid.hits[98,104] = 2
+        m.grid.hit_height[98,104] = .50
+        m.grid.current_hits = np.zeros_like(m.grid.visited)
+        self.assertEqual(m.local()["sweep_region"],"right")
+        np.testing.assert_allclose(m.local()["history_probe_camera_m"],[.075,.50,.225])
+        self.assertNotIn("history_probe_camera_m",m.query("query_local_map"))
+        for h in (-.30, CAM.robot_height):
+            m.grid.hit_height[98,104] = h
+            self.assertNotIn("history_probe_camera_m",m.local())
+        m.grid.hit_height[98,104] = -.15  # 10 cm above the present base on a lower floor.
+        self.assertIn("history_probe_camera_m",m.local())
+        m.grid.consistency = {"state":"CONFLICT"}
+        self.assertNotIn("history_probe_camera_m",m.local())
+        m.grid.consistency = {"state":"CONSISTENT"}
+        m.grid.current_hits[98,104] = True
+        self.assertNotIn("history_probe_camera_m",m.local())
 
     def test_tied_historical_and_current_contacts_report_only_measured_flank(self):
         g = RollingGrid(10,.05,3.)
@@ -552,6 +704,17 @@ class OdometryTests(unittest.TestCase):
             np.testing.assert_allclose(self.m.pose[:3,3],M[:3,3],atol=.035)
             np.testing.assert_allclose(self.m.pose[:3,:3],M[:3,:3],atol=.026)
         self.assertTrue(row['stationary'])
+
+    def test_loop_correction_must_agree_at_body_and_next_step(self):
+        self.update(pose(),0)
+        for i,(corrected,expected) in enumerate(((pose(x=.01),True),(pose(x=.08),False),
+                                                  (pose(yaw=12),False)),1):
+            previous = (self.m.frame,pose())
+            with patch.object(self.m.vo,"locate",return_value=(
+                    corrected,"RELIABLE",dict(reference=i-1,matched_key=0),previous)):
+                self.m.vo.adjacent = np.eye(4)
+                row = self.update(pose(),i)
+            self.assertEqual(row["registration"]["adjacent_sweep_agrees"],expected)
 
     def test_duplicate_verified_view_skips_registration_and_fusion(self):
         self.update(pose(),0)

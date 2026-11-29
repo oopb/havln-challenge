@@ -183,6 +183,41 @@ class Geometry:
         changed |= ~np.isclose(before.depth,after.depth,rtol=0.,atol=0.,equal_nan=True)
         return changed.any() and self.person_pass_risk([0.,0.,1.,1.],changed=changed)
 
+    def new_sweep_intrusion(self, previous_depth):
+        """At an unchanged camera pose, find a measured surface entering the next step."""
+        cam = self.camera
+        inside = self.obstacles & (self.z > 0) & (
+            np.hypot(self.x, np.maximum(0., self.z - cam.forward_step)) <= cam.robot_radius)
+        if not inside.any():
+            return None
+        old = metric_depth(previous_depth[inside], cam)
+        old_x = cam.camera_x + self.ray_x[inside] * old
+        old_z = cam.camera_z + self.ray_forward[inside] * old
+        # Require a measured background clear of the sweep by the depth tolerance.
+        tolerance = min(.02, .2 * cam.robot_radius)
+        entered = (old > self.depth[inside] + tolerance) & (
+            np.hypot(old_x, np.maximum(0., old_z - cam.forward_step)) > cam.robot_radius + tolerance)
+        if not entered.any():
+            return None
+        inside[inside] = entered
+        # Count only pixels belonging to solid patches, excluding isolated samples.
+        blocks = inside[1:,1:] & inside[:-1,1:] & inside[1:,:-1] & inside[:-1,:-1]
+        if not blocks.any():
+            return None
+        inside.fill(False)
+        for y in (0, 1):
+            for x in (0, 1):
+                inside[y:y+blocks.shape[0], x:x+blocks.shape[1]] |= blocks
+        if inside.sum() < max(6, int(cam.width * cam.height * .0003)):
+            return None
+        x, z = self.x[inside], self.z[inside]
+        core = .25 * cam.robot_radius
+        region = "right_edge" if np.all(x > core) else "left_edge" if np.all(x < -core) else "center"
+        gap = np.hypot(x, np.maximum(0., z - cam.forward_step)) - cam.robot_radius
+        return dict(source="same_stance_depth_change", next_step_prediction="likely_contact",
+                    affected_regions=[dict(region=region, nearest_forward_m=round(float(z.min()), 3),
+                                           swept_clearance_m=round(float(gap.min()), 3), support_pixels=len(z))])
+
     @staticmethod
     def unchanged_box(before, after, box):
         """Compare the normalized box separately at RGB and Depth resolution."""
@@ -408,6 +443,49 @@ class Geometry:
                     range_m=round(float(min(lz, rz)), 2), normal_right_deg=round(-angle),
                     left_gap_m=round(float(left_gap), 2), right_gap_m=round(float(right_gap), 2))
 
+    def approach_cross_section(self):
+        """Check the projected straight line between measured sides, including continuous walls."""
+        if self.pitch_deg != 0:
+            return None
+        cam = self.camera
+        radius, step = cam.robot_radius, cam.forward_step
+        # Test vertical strips across the opening at 2--5 steps. Keep the two
+        # endpoints and the through-rays on the same image row.
+        sample = np.s_[::4, ::2]
+        x, z = self.x[sample], self.z[sample]
+        body = self.obstacles[sample] & (self.height[sample] > cam.max_step_height + .03)
+        rows_needed = max(3, math.ceil(cam.height * .06 / 4))
+        if not np.any(body & (abs(x) < radius) & (z >= 1.5*step) & (z <= 5.5*step)):
+            return None
+        for steps_ahead in (2, 3, 4, 5):
+            distance = steps_ahead * step
+            band = body & (abs(z - distance) <= step / 2)
+            left = np.where(band & (x < 0), x, -np.inf).max(axis=1)
+            right = np.where(band & (x > 0), x, np.inf).min(axis=1)
+            width = right - left
+            paired = ((width > 2 * radius) & (width < 4 * step)
+                      & (np.minimum(-left, right) < radius))
+            rows = np.flatnonzero(paired)
+            if len(rows) < rows_needed:
+                continue
+            middle = (left[rows] + right[rows]) / 2
+            # A closed panel can return points on both sides. Require valid
+            # rays beyond the slice across a full body width at its midpoint.
+            ray_x = cam.camera_x + self.ray_x[sample][rows] * (distance - cam.camera_z)
+            through = abs(ray_x - middle[:, None]) <= radius
+            deep = (z[rows] > distance + step) & (self.depth[sample][rows] < cam.max_depth)
+            rows = rows[through.any(axis=1) & np.all(~through | deep, axis=1)]
+            for run in np.split(rows, np.flatnonzero(np.diff(rows) != 1) + 1):
+                if len(run) < rows_needed or max(np.ptp(left[run]), np.ptp(right[run])) > radius:
+                    continue
+                lx, rx = np.median(left[run]), np.median(right[run])
+                if abs(lx + rx) < 2 * radius:
+                    continue
+                return dict(action="check_approach", range_m=round(distance, 2),
+                            left_gap_m=round(float(-lx-radius), 2), right_gap_m=round(float(rx-radius), 2),
+                            center_right_deg=round(math.degrees(math.atan2((lx+rx)/2, distance))))
+        return None
+
     def occluded_side(self):
         """Find a near flank whose inward edge opens onto a much farther surface."""
         if self.pitch_deg != 0:
@@ -530,19 +608,23 @@ class Geometry:
         return bool(columns.size >= width and np.any(
             np.convolve(columns.astype(int), np.ones(width, dtype=int), mode="valid") == width))
 
-    def sweep_base_inspection(self, side, low_view, *, support=False):
-        """Check representative low points in the new sweep, including its rounded nose."""
+    def sweep_base_inspection(self, side, low_view, *, support=False, optical_point=None, cell_m=0.):
+        """Locate a missing tread, lower-body sample, or mapped point in same-stance RGB-D."""
         cam = self.camera
-        offsets = {"left": (-.85, -.5), "right": (.5, .85), "center": (-.25, 0., .25),
-                   "both_sides": (-.85, -.5, .5, .85)}[side]
-        x = np.asarray(offsets) * cam.robot_radius
-        # At each lateral offset the leading edge of the body advances by one step.
-        nose = np.sqrt(cam.robot_radius**2 - x**2)
-        z = (nose[:, None] + cam.forward_step * np.array([.25, .5, 1.])).ravel()
-        x = np.repeat(x, 3)
-        dx, dz = x - cam.camera_x, z - cam.camera_z
-        dy = (0. if support else cam.max_step_height + .03) - cam.camera_height
-        seen = np.zeros(z.size, dtype=bool)
+        if optical_point is None:
+            offsets = {"left": (-.85, -.5), "right": (.5, .85), "center": (-.25, 0., .25),
+                       "both_sides": (-.85, -.5, .5, .85)}[side]
+            x = np.asarray(offsets) * cam.robot_radius
+            # The leading edge of the body advances one step at each lateral offset.
+            nose = np.sqrt(cam.robot_radius**2 - x**2)
+            dz = (nose[:, None] + cam.forward_step * np.array([.25, .5, 1.])).ravel() - cam.camera_z
+            dx = np.repeat(x, 3) - cam.camera_x
+            dy = (0. if support else cam.max_step_height + .03) - cam.camera_height
+        else:
+            # At level, optical y points down. This ray only checks the mapped sample.
+            px, py, pz = optical_point
+            dx, dy, dz = np.array([px]), -py, np.array([pz])
+        seen = np.zeros(dz.size, dtype=bool)
         views = [(self.pitch_deg, self.depth)]
         if low_view is not None and self.pitch_deg == 0:
             views.append(low_view)
@@ -563,14 +645,21 @@ class Geometry:
                 seen[idx] |= ((delta * abs(dy) <= cam.max_step_height)
                               & (delta * np.hypot(dx[idx], dz[idx]) <= cam.robot_radius / 2))
             else:
-                seen[idx] |= np.isfinite(measured) & (measured >= axial[idx])
+                seen[idx] |= np.isfinite(measured) & (measured >= axial[idx] - cell_m / math.sqrt(2))
         if seen.all():
             return None
-        region = ("tread_" if support else "lower_") + side
+        region = ("mapped_" if optical_point is not None else "tread_" if support else "lower_") + side
         down = np.degrees(np.arctan2(-dy, dz[~seen])).max()
         half_fov = math.degrees(math.atan((cam.height-1) / (2*self.fx)))
         clicks = max(0, math.ceil((down - half_fov) / cam.tilt_angle))
         if clicks and (low_view is None or -low_view[0] < clicks * cam.tilt_angle):
+            if optical_point is not None:
+                angle = math.radians(-clicks * cam.tilt_angle)
+                axial = pz * math.cos(angle) + dy * math.sin(angle)
+                vertical = dy * math.cos(angle) - pz * math.sin(angle)
+                if (axial <= 0 or self.fx * abs(px) > axial * (cam.width - 1) / 2
+                        or self.fx * abs(vertical) > axial * (cam.height - 1) / 2):
+                    return dict(region=region, action="inspect_from_new_position")
             return dict(region=region, action="inspect_low_rgbd", look_down_from_level=clicks)
         return dict(region=region, action="inspect_from_new_position")
 

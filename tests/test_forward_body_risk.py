@@ -190,6 +190,28 @@ class ForwardBodyRiskTests(unittest.TestCase):
         self.assertAlmostEqual(measured["left_gap_m"], .36, places=2)
         self.assertAlmostEqual(measured["right_gap_m"], .35, places=2)
 
+    def test_continuous_passage_sides_predict_an_off_center_approach(self):
+        cam = camera()
+        rays = (np.arange(cam.width) - (cam.width-1)/2) / (cam.width/2)
+        with np.errstate(divide="ignore"):
+            left = np.where(rays < 0, -.55 / rays, np.inf)
+            right = np.where(rays + .27 > 0, .30 / (rays + .27), np.inf)
+        def corridor(z, pitch=0):
+            depth = np.broadcast_to(z/10, (cam.height,cam.width))
+            return Geometry(observed(depth,pitch), cam, 0)
+        through = np.minimum(np.minimum(left, right), 3.2)
+        for sign, profile in ((-1, through), (1, through[::-1])):
+            g = corridor(profile)
+            self.assertIsNone(g.opening_alignment())
+            cue = g.approach_cross_section()
+            self.assertEqual(cue["action"], "check_approach")
+            self.assertEqual(np.sign(cue["center_right_deg"]), sign)
+            self.assertGreater(cue["range_m"], 2*cam.forward_step)
+        for profile in (np.minimum(through,.60), np.minimum(left,3.2),
+                        np.minimum(right,3.2), np.where(through>1.,np.nan,through)):
+            self.assertIsNone(corridor(profile).approach_cross_section())
+        self.assertIsNone(corridor(through, -30).approach_cross_section())
+
     def test_side_occlusion_requires_valid_depth_beyond_a_near_flank(self):
         depth = np.full((256, 256), 0.4, dtype=np.float32)
         depth[100:160, :82] = 0.04

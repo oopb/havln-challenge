@@ -169,8 +169,15 @@ class SpatialMemory:
                         fusion_ms = (time.perf_counter()-fusion_start)*1000
                 if direct:
                     old_center,_ = body_pose(previous[1],self.cam)
-                    local_end,_ = body_pose(previous[1] @ np.linalg.inv(self.relative),self.cam)
+                    local_end,local_forward = body_pose(previous[1] @ np.linalg.inv(self.relative),self.cam)
                     moved = float(np.linalg.norm(local_end-old_center))
+                    if key is not None:
+                        # A verified loop can coexist with adjacent registration.
+                        # Compare both ends of the next footprint in the same map.
+                        offset = local_end-center
+                        nose = offset+(local_forward-forward)*(self.cam.forward_step+self.cam.robot_radius)
+                        info["adjacent_sweep_agrees"] = bool(max(np.linalg.norm(offset),np.linalg.norm(nose))
+                                                             <= self.grid.cell/2)
                     stationary = moved<.025
                     self.travel += moved
                 if key is not None or moved is None:
@@ -278,6 +285,47 @@ class SpatialMemory:
         center, _ = body_pose(np.linalg.inv(transform_to_after), self.cam)
         return center
 
+    def local_retry_pose(self, before, after, measured):
+        """Return stop and retry poses in the failed step's level camera frame."""
+        current = self.frame
+        if (not self.vo or current is None or after.index != before.index + 1
+                or current.index < after.index or current.index != self.index):
+            return None
+
+        # match(source, target) returns target_from_source.
+        def source_from_target(source, target):
+            if source.index == target.index:
+                return np.eye(4)
+            transform, _ = self.vo.match(source, target)
+            if transform is None and source is before and target is after:
+                transform, _ = self.vo.match(source, target, flow=True)
+            return None if transform is None else np.linalg.inv(transform)
+
+        motion = source_from_target(before, after)
+        if motion is None or rotation_deg(motion) >= self.cam.turn_angle / 2:
+            return None
+        stop, _ = body_pose(motion, self.cam)
+        if np.linalg.norm(stop - measured) > self.grid.cell:
+            return None
+        direct = source_from_target(before, current)
+        if direct is None:
+            return None
+        center, heading = body_pose(direct, self.cam)
+        if (np.linalg.norm(center - stop) > self.cam.robot_radius
+                or abs(direct[1,3] - motion[1,3]) > self.grid.cell):
+            return None
+        retry = source_from_target(after, current)
+        if retry is None:
+            return None
+        via_stop = motion @ retry
+        other, other_heading = body_pose(via_stop, self.cam)
+        reach = self.cam.forward_step + self.cam.robot_radius
+        delta = other - center
+        if max(np.linalg.norm(delta), np.linalg.norm(delta + reach*(other_heading-heading)),
+               abs(via_stop[1,3] - direct[1,3])) > self.grid.cell:
+            return None
+        return stop, [*center, float(np.degrees(np.arctan2(*heading)))]
+
     def local(self, angle_deg=0., distance_m=2.):
         if (type(angle_deg) not in (float,int) or not -180<=angle_deg<=180 or
                 type(distance_m) not in (float,int) or not self.grid.cell<=distance_m<=self.far):
@@ -305,6 +353,19 @@ class SpatialMemory:
         labels[((self.raster & 16) != 0) & (labels < 2)] = 5
         result = self.grid.corridor(labels,center,direction,self.cam.robot_radius,distance_m,
                                     self.cam.forward_step,self.margin,edges=(self.raster & 16)!=0)
+        contact = result.get("history_ahead") or result
+        cell = contact.pop("_history_cell",None)
+        if (cell is not None and angle_deg==0 and not result.get("step_hazard")
+                and getattr(self.grid,"consistency",{}).get("state")!="CONFLICT"):
+            # Horizontal position is cell-quantized. Use the recorded return's elevation,
+            # including after a floor change, and the current optical pose for visibility.
+            ix,iz = cell
+            height = self.grid.hit_height[iz,ix]
+            if 0 < height+self.pose[1,3] < self.cam.robot_height:
+                x,z = (self.grid.origin+cell+.5)*self.grid.cell
+                point = np.array([x-self.cam.camera_x,self.cam.camera_height-height,z-self.cam.camera_z])
+                optical = (point-self.pose[:3,3]) @ self.pose[:3,:3]
+                result["history_probe_camera_m"] = optical.round(4).tolist()
         result["map_consistency"] = self.record.get("map_consistency",{}).get("state","UNKNOWN")
         result["terrain"] = self.grid.terrain(center,direction,self.cam.robot_radius,distance_m,
                 self.grid.foot_height(center,self.cam.robot_radius),self.cam.max_step_height,result)
@@ -334,6 +395,56 @@ class SpatialMemory:
                         result["terrain"] = "POSSIBLE_LANDING_AFTER_DESCENT"
         return dict(result,pose=self.quality)
 
+    def flank_turn_advice(self, warning):
+        side = warning.get("sweep_region")
+        entry = warning.get("estimated_sweep_entry_m")
+        if (warning.get("evidence") != "historical_occupancy" or side not in ("left","right")
+                or entry is None or not 0 <= entry <= self.cam.forward_step
+                or self.pose is None or self.quality != "RELIABLE"
+                or self.record.get("map_consistency",{}).get("state") == "CONFLICT"
+                or getattr(self.grid,"consistency",{}).get("state") == "CONFLICT"):
+            return None
+        away = -self.cam.turn_angle if side == "right" else self.cam.turn_angle
+        step = self.cam.forward_step
+        angles = (away, 2 * away) if 2 * abs(away) <= 30 else (away,)
+        inspect = None
+        for angle in angles:
+            candidate = self.local(angle, step)
+            clear = (candidate["step_state"] == "OBSERVED_FREE" and not candidate["margin_risk"]
+                     and not candidate["height_edge_within_step"])
+            if clear and entry > 0:
+                toward = self.local(-away, step)
+                if toward["step_state"] == "BLOCKED" and ("history_ahead" not in toward or toward["history_ahead"]):
+                    turn_side = "left" if angle < 0 else "right"
+                    return dict(response="align_" + turn_side + "_to_passage_center", turn_right_deg=angle)
+                break
+            margin = candidate.get("margin_contact", {})
+            # Old occupancy at the starting footprint can keep every heading
+            # BLOCKED. A view away can distinguish it from a new contact.
+            initial_only = ("history_ahead" in candidate and candidate["history_ahead"] is None
+                            and candidate.get("obstacle_source") == "history")
+            old_margin = (candidate["step_state"] == "OBSERVED_FREE" and margin.get("closing")
+                          and margin.get("obstacle_source") == "history" and margin.get("sweep_region") == side
+                          and margin.get("first_contact_kind") == "occupancy")
+            if (inspect is None and (initial_only or old_margin) and not candidate.get("step_hazard")
+                    and not candidate["height_edge_within_step"] and candidate.get("dynamic_m") is None):
+                inspect = angle
+            if candidate["step_state"] != "BLOCKED" and not margin.get("closing"):
+                break
+        if inspect is not None:
+            toward = self.local(-away, step)
+            contact = toward.get("history_ahead") or toward
+            if (toward["step_state"] == "BLOCKED" and (contact.get("sweep_contact_m") or 0) > 0
+                    and contact.get("sweep_region") == side):
+                return dict(response="turn_to_inspect", turn_right_deg=inspect)
+        return None
+
+    def observed_turn_from_flank(self, warning):
+        advice = self.flank_turn_advice(warning)
+        if advice and advice["response"] != "turn_to_inspect":
+            return advice["turn_right_deg"]
+        return None
+
     def history(self):
         out = {k:self.record.get(k) for k in ("quality","body","moved_m","stationary","measured_path_m",
                                                 "visited_cells_window","revisit","turn_only")}
@@ -356,12 +467,21 @@ class SpatialMemory:
             if type(detail) is not bool:
                 raise ValueError("candidates must be boolean")
             out = self.local(**kwargs)
+            out.pop("history_probe_camera_m",None)
+            if out.get("margin_risk") and (not out.get("margin_contact",{}).get("closing")
+                                           or out.get("map_consistency") == "CONFLICT"):
+                out.pop("margin_contact",None)
+                out.pop("margin_risk")
             def label_history(view):
                 if (not view.get("step_hazard") and view.get("first_contact_kind")=="occupancy"
                         and view.get("obstacle_source")=="history"):
                     for field in ("state","step_state"):
                         if view[field]=="BLOCKED":
                             view[field]="HISTORICAL_RISK"
+                    if "history_ahead" in view and view["history_ahead"] is None:
+                        del view["history_ahead"]
+                        view["step_state"] = "UNKNOWN"
+                        view["initial_footprint_only"] = True
                 return view
             label_history(out)
             if detail:

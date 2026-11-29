@@ -6,6 +6,7 @@ session. Every result stays under --output-dir/traces/<split>-<id>, and only the
 parent may create a timestamped sibling diagnostic ZIP.
 """
 import argparse
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 import fcntl
@@ -25,7 +26,7 @@ from havln_agent.codex_batch import planned_splits, select_episodes
 from havln_agent.submission_contract import SPLITS
 from havln_agent.codex_usage import (compare_rate_limits, format_quota_summary,
                                      read_rate_limits)
-from scripts.run_codex_episode import archive_codex_run, MCP_IMPORT_PROBE, MCP_STARTUP_RETRY
+from scripts.run_codex_episode import ACCOUNT_RATE_LIMIT, archive_codex_run, MCP_IMPORT_PROBE, MCP_STARTUP_RETRY
 
 HERE = Path(__file__).resolve().parent
 
@@ -38,12 +39,23 @@ def _docker(args, command, **options):
 def discover_ids(args, split):
     """Read real dataset IDs once, validating Phase 2 official coverage."""
     program = (
-        "import json,sys;from havln_agent.codex_batch import dataset_ids;"
-        "print(json.dumps(dataset_ids(sys.argv[1],sys.argv[2])))"
+        "import json,sys;from havln_agent.codex_batch import dataset_manifest;"
+        "print(json.dumps(dataset_manifest(sys.argv[1],sys.argv[2])))"
     )
     result = _docker(args, ["python", "-c", program, args.data_root, split],
                      check=True, capture_output=True, text=True, timeout=120)
-    return json.loads(result.stdout)
+    manifest = json.loads(result.stdout)
+    args.manifests = getattr(args, "manifests", {})
+    args.manifests[split] = manifest
+    return [int(i) for i in manifest["instructions"]]
+
+
+def quota_wait_seconds(snapshot):
+    limits = snapshot.get("limits", {})
+    windows = limits.get("codex") or limits.get("default") or {}
+    delays = [max(0, w["resets_at"] - time.time() + 1) if w.get("resets_at") else 60
+              for w in windows.values() if w.get("remaining_percent") == 0]
+    return max(delays, default=0)
 
 
 def validate_options(parser, args):
@@ -51,8 +63,10 @@ def validate_options(parser, args):
         parser.error("--episode-ids cannot be combined with --episode-start or --episode-limit")
     if not 1 <= args.max_steps <= 500:
         parser.error("--max-steps must be in 1..500")
-    if not 1 <= args.timeout_seconds <= 14400:
-        parser.error("--timeout-seconds must be in 1..14400")
+    if args.timeout_seconds is None:
+        args.timeout_seconds = 0 if args.phase == "phase2" else 2400
+    if args.timeout_seconds < 0:
+        parser.error("--timeout-seconds must be nonnegative")
     if args.batch < 1:
         parser.error("--batch must be a positive number of processes per GPU")
     if not args.gpu_ids or len(set(args.gpu_ids)) != len(args.gpu_ids) or min(args.gpu_ids) < 0:
@@ -85,13 +99,22 @@ def preflight(args):
          [args.docker_bin, "exec", "-w", "/toolkit", args.container,
           "python", "-c", MCP_IMPORT_PROBE]),
     ]
+    storage_probe = (
+        "import os,shutil,sys;from pathlib import Path;"
+        "p=Path(sys.argv[1]);base=next(x for x in (p,*p.parents) if x.exists());"
+        "assert base.is_dir() and os.access(str(base),os.W_OK|os.X_OK),'Output parent is not writable';"
+        "print(str(base),round(shutil.disk_usage(str(base)).free/2**30),'GiB free')"
+    )
+    probes.append(("Output storage", [args.docker_bin, "exec", args.container,
+                                      "python", "-c", storage_probe, args.output_dir]))
     for name, command in probes:
         result = subprocess.run(command, capture_output=True,
                                 text=True, timeout=45, check=False)
         if result.returncode:
             raise RuntimeError(name + " failed: " +
                                (result.stderr or result.stdout)[-2400:])
-        print("PASS", name, flush=True)
+        detail = " " + result.stdout.strip() if name == "Output storage" else ""
+        print("PASS", name + detail, flush=True)
 
 
 def reserve_output_directory(args):
@@ -117,6 +140,7 @@ def copy_json(args, destination, payload, tempdir):
 
 
 def build_child_command(args, split, episode_id, gpu):
+    instruction = getattr(args, "manifests", {}).get(split, {}).get("instructions", {}).get(str(episode_id))
     return [
         sys.executable, str(HERE / "run_codex_episode.py"),
         "--phase", args.phase, "--split", split,
@@ -129,6 +153,8 @@ def build_child_command(args, split, episode_id, gpu):
         "--container", args.container, "--output-dir", args.output_dir,
         "--data-root", args.data_root,
         *(["--spatial-mode", args.spatial_mode] if getattr(args, "spatial_mode", "off") != "off" else []),
+        *(["--rate-limit-signal", str(args.rate_signal)] if getattr(args, "rate_signal", None) else []),
+        *(["--public-instruction=" + instruction] if instruction else []),
         "--batch-child", "--no-auto-archive",
     ]
 
@@ -136,6 +162,7 @@ def build_child_command(args, split, episode_id, gpu):
 def run_batch(args, episodes, tempdir):
     """Use threads only to supervise fully isolated child processes."""
     locks = {gpu: threading.BoundedSemaphore(args.batch) for gpu in args.gpu_ids}
+    args.rate_signal = Path(tempdir) / "provider-rate-limit"
     processes = {}
     guard = threading.Lock()
     aborted = threading.Event()
@@ -162,6 +189,8 @@ def run_batch(args, episodes, tempdir):
                             pass_fds=getattr(args, "batch_lock_fds", ())) as process:
                         with guard:
                             processes[episode] = process
+                            if aborted.is_set():
+                                process.send_signal(signal.SIGINT)
                         returncode = process.wait()
                 except OSError as error:
                     log.write("Unable to launch child: " + str(error) + "\n")
@@ -179,7 +208,7 @@ def run_batch(args, episodes, tempdir):
                       flush=True)
             outcome = dict(returncode=returncode, log_file=log_name,
                            gpu_id=gpu, seconds=round(time.monotonic() - started, 3))
-            if (not retry and not aborted.is_set() and
+            if ((not retry or returncode == ACCOUNT_RATE_LIMIT) and not aborted.is_set() and
                     returncode not in (0, 130, -signal.SIGINT, -signal.SIGTERM)):
                 if returncode == MCP_STARTUP_RETRY:
                     outcome["retry_reason"] = "incomplete"
@@ -206,21 +235,72 @@ def run_batch(args, episodes, tempdir):
     executor = ThreadPoolExecutor(max_workers=workers)
     try:
         single_split = not getattr(args, "mixed_plan", False) and len({split for split, _ in episodes}) == 1
-        futures = {executor.submit(execute, i, (split, ident)):
-                   (i, str(ident) if single_split else f"{split}-{ident}", None)
-                   for i, (split, ident) in enumerate(episodes)}
+        pending = deque((i, str(ident) if single_split else f"{split}-{ident}", None)
+                        for i, (split, ident) in enumerate(episodes))
+        futures = {}
+        delay = quota_wait_seconds(getattr(args, "quota_before", {}))
+        resume_at = time.monotonic() + delay if delay else 0
+        if delay:
+            print(f"Account quota exhausted before launch; waiting {delay:.0f}s", flush=True)
+        recovery = bool(delay)
+        probe = None
+        backoff = 60
+        def pause_for_limit():
+            nonlocal backoff, resume_at, recovery
+            recovery = True
+            if not resume_at:
+                delay = max(backoff, quota_wait_seconds(read_rate_limits(args.codex_bin)))
+                resume_at = time.monotonic() + delay
+                backoff = min(900, 2 * backoff)
+                print(f"Account rate limit; pausing new sessions for {delay:.0f}s", flush=True)
+
         try:
-            while futures:
-                finished, _ = wait(futures, return_when=FIRST_COMPLETED)
+            while pending or futures:
+                if args.rate_signal.exists():
+                    args.rate_signal.unlink()
+                    pause_for_limit()
+                if pending and resume_at and time.monotonic() >= resume_at:
+                    delay = quota_wait_seconds(read_rate_limits(args.codex_bin))
+                    resume_at = time.monotonic() + delay if delay else 0
+                    if delay:
+                        print(f"Account quota still exhausted; waiting {delay:.0f}s", flush=True)
+                while pending and len(futures) < workers and not resume_at:
+                    if recovery and probe is not None:
+                        break
+                    index, ident, first = pending.popleft()
+                    future = executor.submit(execute, index, episodes[index], first is not None)
+                    futures[future] = (index, ident, first)
+                    if recovery:
+                        probe = future
+                        break
+                timeout = max(0, resume_at - time.monotonic()) if pending and resume_at else None
+                if not futures:
+                    time.sleep(timeout)
+                    continue
+                wait_for = min(timeout, 5) if timeout is not None else (5 if pending else None)
+                finished, _ = wait(futures, timeout=wait_for, return_when=FIRST_COMPLETED)
                 for future in finished:
-                    index, ident, first = futures[future]
+                    index, ident, first = futures.pop(future)
                     try:
                         outcome = future.result()
                     except Exception as error:
                         outcome = dict(returncode=127, error=str(error)[:300])
+                    limited = outcome["returncode"] == ACCOUNT_RATE_LIMIT
+                    if future is probe:
+                        probe = None
+                        if outcome["returncode"] == 0 and not resume_at:
+                            recovery = False
+                            backoff = 60
+                    if limited:
+                        # In-flight workers finish normally; account throttling has no retry cap.
+                        pause_for_limit()
+                        if outcome.get("retry_reason") == "incomplete":
+                            pending.appendleft((index, ident, first))
+                            continue
+                        if outcome.get("retry_reason") == "valid_export":
+                            outcome["returncode"] = 0
                     if first is None and outcome.get("retry_reason") == "incomplete":
-                        retry = executor.submit(execute, index, episodes[index], True)
-                        futures[retry] = (index, ident, outcome)
+                        pending.append((index, ident, outcome))
                         print("Episode", ident, ": incomplete attempt queued for retry", flush=True)
                     else:
                         if first is not None:
@@ -232,9 +312,10 @@ def run_batch(args, episodes, tempdir):
                         print("Episode", ident, ": retry" if first else ":", label,
                               "|", len(completed), "/", len(episodes),
                               "| GPU", outcome.get("gpu_id"), flush=True)
-                    del futures[future]
         except KeyboardInterrupt:
             aborted.set()
+            for _, ident, _ in pending:
+                completed[ident] = dict(returncode=130, cancelled=True)
             print("Interrupt received: stopping active Codex episode processes...",
                   file=sys.stderr, flush=True)
             for future in futures:
@@ -286,7 +367,7 @@ def main(argv=None):
     parser.add_argument("--spatial-mode", choices=("off","baseline","passive","active"), default="off")
     parser.add_argument("--gpu-ids", type=int, nargs="+", default=[0])
     parser.add_argument("--max-steps", type=int, default=128)
-    parser.add_argument("--timeout-seconds", type=int, default=2400)
+    parser.add_argument("--timeout-seconds", type=int, help="Per-session deadline, 0 for unlimited (Phase 2 default)")
     parser.add_argument("--model", default="gpt-6-astra")
     parser.add_argument("--reasoning-effort", default="medium",
                         choices=("low", "medium", "high", "xhigh"))
@@ -340,7 +421,7 @@ def main(argv=None):
 def retry_info(args, prepare=False):
     result = _docker(args, ["python", "-m", "havln_agent.codex_batch", "--output-dir", args.output_dir,
                             "--prepare-retry" if prepare else "--inspect-retry"],
-                     check=True, capture_output=True, text=True, timeout=120)
+                     check=True, capture_output=True, text=True)
     return json.loads(result.stdout)
 
 
@@ -388,6 +469,10 @@ def execute_batch(parser, args):
             return 0
         if selected:
             preflight(args)
+            for split, digest in plan.get("dataset_sha256", {}).items():
+                discover_ids(args, split)
+                if args.manifests[split]["sha256"] != digest:
+                    parser.error("Dataset changed since the batch started: " + split)
     else:
         splits = validate_options(parser, args)
         preflight(args)
@@ -407,6 +492,7 @@ def execute_batch(parser, args):
             "started_utc": datetime.now(timezone.utc).isoformat(),
             "phase": args.phase, "selected_ids_by_split": by_split,
             "candidate_counts_by_split": eligible_counts,
+            "dataset_sha256": {s: m["sha256"] for s, m in getattr(args, "manifests", {}).items()},
             "selection_mode": mode,
             "episode_start": None if mode == "explicit" else (args.episode_start or 1),
             "episode_limit": len(selected),
@@ -441,6 +527,7 @@ def execute_batch(parser, args):
                       {"agent_path": "codex_batch_v1", "success": False,
                        "status": "in_progress", "official_submission": False}, tempdir)
             before = read_rate_limits(args.codex_bin)
+            args.quota_before = before
             try:
                 worker_results.update(run_batch(args, selected, tempdir))
             finally:
@@ -459,7 +546,7 @@ def execute_batch(parser, args):
         try:
             result = _docker(args, ["python", "-m", "havln_agent.codex_batch",
                                    "--output-dir", args.output_dir],
-                             check=True, capture_output=True, text=True, timeout=120)
+                             check=True, capture_output=True, text=True)
             summary = json.loads(result.stdout)
         except (OSError, ValueError, subprocess.CalledProcessError,
                 subprocess.TimeoutExpired) as error:

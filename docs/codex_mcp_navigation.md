@@ -71,15 +71,34 @@ Habitat MCP stdio process. **Never use codex exec resume between episodes.**
   forward stops the batch and is logged with `motion_source=adjacent_rgbd`.
   During tracking loss, `motion_hint.last_local_motion_m` gives the forward and right
   components in the previous attempted step’s frame. A localized failed advance can
-  yield `REVIEW_STALLED_SWEEP` once when the fresh view or map still flags risk and
-  the proposed step overlaps the failed sweep. The receipt includes the refreshed RGB-D.
+  yield `REVIEW_STALLED_SWEEP` even when the new depth view is inconclusive.
+  Motion alone can pause a retry once when at least half of both the remaining
+  failed route and the proposed sweep overlap. The comparison excludes measured
+  travel. A short return requires continuous localization at the same elevation.
+  A measured forward across the failed route retires that evidence.
+  When episode tracking breaks, active mode retains the RGB-D pair of the last
+  measured short or sliding step for up to 16 intervening actions. Before
+  retrying, it compares the current level view with each frame. Agreement of
+  both relative poses at the base and forward tip can produce the same one-time
+  pause with `motion_hint.source=local_rgbd`. The comparison uses a local frame.
+  A subsequent forward replaces the saved pair.
   At a mapped height edge, `step_inspection` can identify missing tread evidence.
   `look_down_from_level` counts LOOK_DOWN actions from level for one observation.
   The relative measurement never enters the map or revisit history.
   A reliable map warning can identify the side of the first contacted cells.
-  `mapped_clearance_margin` is a visual advisory when a measured cell crosses
-  the configured margin and nominal sweep contact lies just beyond the step.
-  It does not veto the forward action.
+  For a one-sided historical contact within the next step, the returned view can
+  include `forward_warning.turn_right_deg` (negative turns left). The map first checks one turn away.
+  If that line is tight, it can check two turns away (up to 30 degrees).
+  Both require an observed full step with margin and a blocked sweep toward
+  the warned side. The agent checks the route and new view before advancing.
+  With `turn_to_inspect`, the angle selects a view to inspect when a historical
+  contact is confined to the starting footprint or only the lateral margin.
+  `check_approach` reports left and right body gaps at a measured range and
+  the bearing to their midpoint. It can shorten a queued batch approaching
+  that slice. A single forward still uses the normal near-field checks.
+  `mapped_clearance_margin` uses the expanded sweep’s own distance, side and
+  observation source. It advises on a closing gap. A parallel or receding side
+  wall can remain visible in the diagnostic margin without interrupting a batch.
   Only when useful, `step()` also returns `motion_hint`: cumulative and net
   turn degrees since the last forward that made progress, plus batch turn
   degrees if the batch alone turned >=180 degrees.
@@ -274,8 +293,9 @@ uses the final available movement slot without stopping, the controller
 executes a recorded budget_guard STOP so the resulting sequence remains legal.
 This is reported as budget_guard_stop, NEVER as confirmed navigation success.
 Abnormal CLI termination without STOP remains explicitly incomplete.
-The host launcher has a 2400-second default wall-clock limit, configurable
-with --timeout-seconds. On timeout it sends SIGTERM (then SIGKILL if needed)
+Phase 2 has no batch deadline or default session deadline. Phase 1 retains its
+2400-second per-session default. Set `--timeout-seconds 0` for an unlimited
+session, or a positive value for an explicit per-session deadline. On timeout it sends SIGTERM (then SIGKILL if needed)
 to the Codex process group, including the docker exec MCP child; the host
 run_status.json records exit 124/timed_out=true. Even if Habitat cannot
 finalize its trace, the host audit logs are retained.
@@ -416,6 +436,41 @@ Earlier incomplete traces, worker logs and batch snapshots are retained under
 `retry-attempts/prior-*/`. Replay and scoring use the current trace for each
 originally selected episode. Token totals include available receipts from
 earlier attempts. Quota snapshots in the batch root cover the latest attempt.
+
+### Formal Phase 2 run on the evaluation server
+
+Run these from the checkout in the host base environment. The command below uses the R17 settings (all 3408 test IDs, seed 78, 50 workers on GPU 0, 200 actions,
+active RGB-D map, gpt-6.2-sol with low reasoning). It retains replay files and
+omits the additional diagnostic ZIP. On this server the existing writable
+container mount `/data/havln2` points to `/datadisk/cc/datasets/havln2`.
+Only the separate `agent-runs/phase2-r17` results directory is created there.
+
+```bash
+# Append --preflight to check the same selection without starting navigation.
+python scripts/run_codex_batch.py --phase phase2 --episode-start 1 --episode-limit 3408 \
+  --batch 50 --gpu-ids 0 --seed 78 --max-steps 200 \
+  --model gpt-6.2-sol --reasoning-effort low --spatial-mode active \
+  --no-auto-archive --output-dir /data/havln2/agent-runs/phase2-r17
+# After a host interruption, use the same output and saved selection.
+python scripts/run_codex_batch.py --retry-incomplete --output-dir /data/havln2/agent-runs/phase2-r17
+# Package after the batch completes, using the container output permissions.
+docker exec -w /toolkit havln-cma python scripts/merge_phase2_submissions.py \
+  --run-dirs /data/havln2/agent-runs/phase2-r17 \
+  --output-dir /data/havln2/agent-runs/phase2-submission
+```
+
+The batch waits through exhausted account quota windows. A live 429 pauses new launches while the CLI may reconnect in place. A terminal provider
+rate-limit error pauses new launches, lets active workers finish, and requeues
+the affected unfinished episode without consuming its ordinary failure retry.
+At the reset time the scheduler rechecks the quota. If no reset time is
+available for a rate-limit error, it backs off from 60 seconds up to 15 minutes.
+A single episode tests recovery before full concurrency resumes. If the CLI
+has already closed a session, the retry starts that episode from its initial
+pose and preserves the interrupted trace. Finished action exports and exhausted
+action budgets are retained. A user interrupt still stops the scheduler.
+
+The submission merger verifies actual step logs and exact test ID coverage.
+Use `--check-only` to inspect coverage without writing a ZIP.
 
 ### Batch output and diagnostic archive
 

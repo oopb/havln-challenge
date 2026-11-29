@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 import base64
 import io
 import json
+import logging
 from pathlib import Path
 import re
 import time
@@ -29,7 +30,7 @@ DEPTH_SEVERITY = {None: 0, "tight_clearance": 1, "margin_only": 2,
                   "occluded_corner": 4, "likely_contact": 5}
 REALIGN_PREDICTIONS = ("approach_confirmed", "narrowing_passage", "occluded_corner")
 FORWARD_INTERRUPTION_FEEDBACK = {
-    "FORWARD_BLOCKED": "Depth predicts contact on the next forward step. Observe and leave more room on the indicated side.",
+    "FORWARD_BLOCKED": "Depth predicts contact on the next step. Use the returned view to choose a wider line.",
     "CHECK_LOW_CLEARANCE": "Safety margin only. Realign, or inspect the LOOK_DOWN view, then check the returned level view before one forward step.",
     "UNVERIFIED_CLEARANCE": "Depth cannot verify room on the indicated side. Inspect that area. If it remains uncertain, realign before advancing.",
     "REALIGN_FOR_CLEARANCE": "Leave more room on the tighter side. Realign and check the returned view before advancing.",
@@ -105,6 +106,7 @@ class CodexEpisode:
         self._passed_clipped_flanks = set()
         self._low_step_covered = False
         self._low_view_depth = None
+        self._pre_intrusion_depth = None
         self._low_view_id = None
         self._last_terrain_report = None
         self._low_clear_flanks = set()
@@ -120,6 +122,7 @@ class CodexEpisode:
         self._turn_net_deg = 0.0
         self._recent_stalls = []
         self._reviewed_stall = None
+        self._stall_frames = None
         self._local_stall_motion = None
         self._stalled_heading = None
         # Flag the first clearance inspection for each stalled approach.
@@ -176,8 +179,9 @@ class CodexEpisode:
                 row = self.mapper.update(observation.rgb, observation.depth, self.observation_count-1,
                                          observation.captured_at)
                 if row is not None:
+                    registration = row.get("registration", {})
                     if self._recent_stalls and (row.get("quality") != "RELIABLE" or row.get("moved_m") is None
-                            or row.get("registration", {}).get("matched_key") is not None
+                            or (registration.get("matched_key") is not None and not registration.get("adjacent_sweep_agrees"))
                             or row.get("map_consistency", {}).get("state") == "CONFLICT"):
                         # A gap in adjacent VO breaks the measured stance comparison.
                         self._recent_stalls = [(i, h, None) for i, h, _ in self._recent_stalls]
@@ -239,7 +243,15 @@ class CodexEpisode:
                 flanks[side] = patch
         return flanks
 
-    def _forward_risk(self, geometry, live, edge):
+    def _forward_risk(self, geometry, live, edge, *, before_refresh=None):
+        baseline = self._pre_intrusion_depth if self._pre_intrusion_depth is not None else before_refresh
+        if baseline is not None:
+            intrusion = None
+            if not np.array_equal(baseline, self.current.depth):
+                intrusion = geometry.new_sweep_intrusion(baseline)
+            self._pre_intrusion_depth = baseline if intrusion else None
+            if intrusion:
+                return intrusion
         if self.pitch_deg == 0 and self._low_front_margin:
             for side, distance in self._front_margin(live).items():
                 low = self._low_front_margin.get(side)
@@ -310,6 +322,26 @@ class CodexEpisode:
         side = region if region in ("left", "right", "both_sides") else "center"
         return geometry.sweep_base_inspection(side, self._low_view_depth, support=support)
 
+    def _advise_historical_flank(self, geometry, warning, opening):
+        side = warning.get("sweep_region")
+        if warning["evidence"] != "historical_occupancy" or side not in ("left", "right"):
+            return None
+        front = self._front_depth_map() or {}
+        point = front.get("history_probe_camera_m")
+        if point is None or front.get("map_consistency") == "CONFLICT":
+            return None
+        away = "right" if side == "left" else "left"
+        if (opening and opening["action"] == "realign"
+                and opening[away + "_gap_m"] - opening[side + "_gap_m"] >= self.camera.robot_radius
+                and opening["left_gap_m"] + opening["right_gap_m"] >= 2 * self.mapper.margin):
+            warning["response"] = "align_" + away + "_to_passage_center"
+            return None
+        inspection = geometry.sweep_base_inspection(side, self._low_view_depth, optical_point=point,
+                                                   cell_m=self.mapper.record["cell_m"])
+        if inspection:
+            warning["response"] = "see_step_inspection"
+        return inspection
+
     def _front_depth_map(self):
         if self.spatial_mode != "active" or self.mapper is None or self.pitch_deg != 0:
             return None
@@ -326,6 +358,10 @@ class CodexEpisode:
             return None
         if front.get("step_hazard"):
             front = dict(front, **front["step_hazard"])
+        elif "history_ahead" in front:
+            if not front["history_ahead"]:
+                return None
+            front = dict(front, **front["history_ahead"])
         if front.get("obstacle_source") == "history" and front.get("first_contact_kind", "occupancy") == "occupancy":
             # Historical occupancy is advisory until corroborated in the current sweep.
             return self._depth_warning(front, self.camera, False, False) if include_margin else None
@@ -346,10 +382,11 @@ class CodexEpisode:
         if not front:
             return None
         if front.get("step_state") != "BLOCKED":
-            hit = front.get("sweep_contact_m")
-            if not (front.get("margin_risk") and hit is not None and
-                    camera.forward_step < hit <= camera.forward_step + margin):
+            contact = front.get("margin_contact")
+            if (margin <= 0 or not contact or not contact["closing"] or
+                    front.get("map_consistency") == "CONFLICT"):
                 return None
+            front = contact
             evidence = "mapped_clearance_margin"
         elif previously_blocked and not short_step and "first_contact_kind" not in front:
             return None
@@ -363,8 +400,10 @@ class CodexEpisode:
             evidence = "mapped_occupancy"
         warning = dict(evidence=evidence, estimated_sweep_entry_m=front.get("sweep_contact_m"),
                        source="rgbd_map", response="realign_to_passage_center")
-        if evidence in ("mapped_occupancy", "mapped_clearance_margin") and front.get("obstacle_source") == "history":
+        if evidence == "mapped_occupancy" and front.get("obstacle_source") == "history":
             warning.update(evidence="historical_occupancy", response="check_current_view")
+        if evidence == "mapped_clearance_margin" and front.get("obstacle_source") == "history":
+            warning["response"] = "check_current_view"
         if front.get("sweep_region"):
             warning["sweep_region"] = front["sweep_region"]
         if evidence in ("mapped_occupancy", "mapped_clearance_margin") and front.get("obstacle_source"):
@@ -587,8 +626,34 @@ class CodexEpisode:
             warning = info.get("forward_warning")
             if inspection is None and warning:
                 inspection = self._mapped_step_inspection(geometry, warning, info.get("motion_hint"))
+                if inspection is None:
+                    advice = None
+                    if (not body_risk and not occluded_side and not opening
+                            and warning["evidence"] == "historical_occupancy"
+                            and warning.get("sweep_region") in ("left","right")):
+                        try:
+                            advice = self.mapper.flank_turn_advice(warning)
+                        except Exception:
+                            logging.getLogger(__name__).warning("Flank sweep comparison failed", exc_info=True)
+                    if advice:
+                        warning.update(advice)
+                    else:
+                        inspection = self._advise_historical_flank(geometry, warning, opening)
             if inspection:
                 info["step_inspection"] = inspection
+        warning = info.get("forward_warning") or {}
+        if (not self.done and not opening and not occluded_side and not stall_inspection and not obstacle["confirmed"]
+                and not info.get("forward_blocked_by_depth") and "step_inspection" not in info
+                and warning.get("response") in (None, "check_current_view")
+                and (not body_risk or body_risk.get("next_step_prediction") == "tight_clearance")):
+            approach = geometry.approach_cross_section()
+            if approach:
+                crowded = "left" if approach["left_gap_m"] < approach["right_gap_m"] else "right"
+                live_sides = {p["region"] for p in (body_risk or {}).get("affected_regions", [])}
+                if (warning.get("sweep_region") in (None, "center", crowded)
+                        and live_sides <= {crowded + "_edge"}
+                        and (not near_floor_hidden or live_sides or warning.get("sweep_region") == crowded)):
+                    info["opening_alignment"] = approach
         if stall_inspection:
             self._stall_depth_pending = False
         gaps = {r["region"]: r["swept_clearance_m"] for r in (body_risk or {}).get("affected_regions", [])
@@ -803,26 +868,28 @@ class CodexEpisode:
             context["last_evidence"] = self.route_evidence[-1]
         return context
 
-    def _sweep_overlap(self, start, yaw, body):
+    def _sweep_overlap(self, start, yaw, stopped_at, body, measured_end=None):
         """Coverage of both attempted sweeps outside the already occupied disks."""
         radius, step = self.camera.robot_radius, self.camera.forward_step
         origins = np.array([start, body[:2]])
         angles = np.radians([yaw, body[2]])
         headings = np.column_stack((np.sin(angles), np.cos(angles)))
         ends = origins + step * headings
-        bounds = np.vstack((origins, ends))
+        if measured_end is not None:
+            ends[1] = measured_end
+        bounds = np.vstack((origins, ends, stopped_at))
         spacing = radius / 8
         lo, hi = bounds.min(axis=0) - radius, bounds.max(axis=0) + radius
         x, z = np.meshgrid(np.arange(lo[0], hi[0]+spacing, spacing),
                            np.arange(lo[1], hi[1]+spacing, spacing))
-        sweeps = []
-        for origin, heading in zip(origins, headings):
+        def swept(origin, end):
             dx, dz = x - origin[0], z - origin[1]
-            along = np.clip(dx*heading[0] + dz*heading[1], 0, step)
-            sweeps.append((dx-along*heading[0])**2 + (dz-along*heading[1])**2 <= radius**2)
+            delta = end - origin
+            t = np.clip((dx*delta[0] + dz*delta[1]) / max(delta @ delta, 1e-12), 0., 1.)
+            return (dx-t*delta[0])**2 + (dz-t*delta[1])**2 <= radius**2
         outside = ((x-origins[1,0])**2 + (z-origins[1,1])**2 > radius**2)
-        prior = sweeps[0] & outside & ((x-start[0])**2 + (z-start[1])**2 > radius**2)
-        current = sweeps[1] & outside
+        prior = swept(start, ends[0]) & ~swept(start, stopped_at) & outside
+        current = swept(origins[1], ends[1]) & outside
         shared = np.count_nonzero(prior & current)
         # A residual smaller than one map cell is sensitive to VO/grid jitter.
         cell = self.mapper.record.get("cell_m", radius/2)
@@ -835,9 +902,54 @@ class CodexEpisode:
         live = (center_blocked or prediction in (*REALIGN_PREDICTIONS, "likely_contact", "tight_clearance", "margin_only")
                 or warning.get("nearest_obstacle_source") == "current_view")
         history = warning.get("evidence") == "historical_occupancy"
-        if latest_only and not (live or history):
+        if (latest_only and not (live or history) and self._recent_stalls
+                and self._reviewed_stall == self._recent_stalls[-1][0]):
             return None
         return self._motion_hint((), live_risk=live, historical_risk=history, latest_only=latest_only)
+
+    def _review_stalled_sweep(self, geometry, risk, warning):
+        if not self._recent_stalls:
+            return None
+        stall_id, _, anchor = self._recent_stalls[-1]
+        if anchor is None:
+            frames = self._stall_frames
+            if (frames is None or self.mapper is None or self._reviewed_stall == stall_id
+                    or self.pitch_deg != 0 or self.mapper.record.get("observation_id") != self.current_id
+                    or len(self.actions) - 1 - stall_id > 16):
+                return None
+            before, after, measured = frames
+            try:
+                pose = self.mapper.local_retry_pose(before, after, measured)
+            except Exception:
+                logging.getLogger(__name__).warning("Local RGB-D retry registration failed", exc_info=True)
+                self._stall_frames = None
+                return None
+            if pose is None:
+                return None
+            remaining, proposed = self._sweep_overlap(np.zeros(2), 0., *pose)
+            if min(remaining, proposed) < .5:
+                return None
+            self._reviewed_stall = stall_id
+            return dict(similar_stalled_approach="change_approach_position",
+                        failed_sweep_remaining_covered=round(remaining, 2),
+                        next_sweep_overlapping=round(proposed, 2),
+                        last_local_motion_m=dict(forward=round(measured[1],3), right=round(measured[0],3)),
+                        source="local_rgbd")
+        hint = self._stall_view_hint(risk, warning, geometry.central_forward_obstruction()["confirmed"],
+                                     latest_only=True)
+        response = (hint or {}).get("similar_stalled_approach")
+        if not response:
+            return None
+        if self._reviewed_stall == stall_id:
+            if hint["next_sweep_overlapping"] < .5:
+                return None
+            if response == "inspect_stalled_sweep":
+                entry = warning.get("estimated_sweep_entry_m")
+                if (entry is None or not 0 < entry <= self.camera.forward_step
+                        or not self._mapped_step_inspection(geometry, warning, hint)):
+                    return None
+        self._reviewed_stall = stall_id
+        return hint
 
     def _motion_hint(self, executed, *, live_risk=False, historical_risk=False, latest_only=False):
         """Report local turn history and recent stalled directions."""
@@ -858,27 +970,33 @@ class CodexEpisode:
         for idx, heading, anchor in (self._recent_stalls[-1:] if latest_only else self._recent_stalls):
             recent_attempt = len(self.actions) - 1 - idx <= 16
             if anchor is not None:
-                # Preserve the approach through in-place inspections only while VO
-                # still connects the two stances within one body radius.
-                point, yaw, path, attempt_start = anchor
+                # VO must connect both stances. A short return after moving away
+                # additionally needs the same measured elevation.
+                point, yaw, path, attempt_start, elevation = anchor
                 if (body is not None and record.get("quality") == "RELIABLE" and record.get("observation_id") == self.current_id
                         and record.get("map_consistency", {}).get("state") != "CONFLICT"):
                     bearing = (yaw - body[2] + 180) % 360 - 180
-                    if ((recent_attempt or abs(bearing) <= self.camera.hfov / 2)
-                            and record["measured_path_m"] - path <= self.camera.robot_radius
+                    in_place = record["measured_path_m"] - path <= self.camera.robot_radius
+                    height = record.get("base_elevation_m")
+                    local_return = (recent_attempt and elevation is not None and height is not None
+                                    and abs(height - elevation) <= record["cell_m"])
+                    if ((local_return or (in_place and (recent_attempt or abs(bearing) <= self.camera.hfov / 2)))
                             and np.linalg.norm(point - body[:2]) <= self.camera.robot_radius):
                         recent.append(bearing)
-                        repeated_here = any(
-                            other_idx != idx and other is not None
-                            and np.linalg.norm(other[0] - point) <= 2 * self.camera.robot_radius
-                            for other_idx, _, other in self._recent_stalls)
-                        if live_risk or historical_risk or repeated_here:
-                            remaining, proposed = self._sweep_overlap(attempt_start, yaw, body)
-                            if max(remaining, proposed) >= .5:
-                                hint["failed_sweep_remaining_covered"] = round(remaining, 2)
-                                hint["next_sweep_overlapping"] = round(proposed, 2)
-                                hint["similar_stalled_approach"] = ("change_approach_position" if live_risk
-                                                                    else "inspect_stalled_sweep")
+                        remaining, proposed = self._sweep_overlap(attempt_start, yaw, point, body)
+                        # Without a pictured hazard, require both a substantial residual
+                        # and a substantial fraction of the proposed step to overlap.
+                        motion_only = recent_attempt and min(remaining, proposed) >= .5
+                        if motion_only or ((live_risk or historical_risk) and max(remaining, proposed) >= .5):
+                            if motion_only and not (historical_risk or live_risk):
+                                angle = np.radians(yaw)
+                                dx, dz = point - attempt_start
+                                hint["last_local_motion_m"] = dict(forward=round(float(dx*np.sin(angle) + dz*np.cos(angle)),3),
+                                                                   right=round(float(dx*np.cos(angle) - dz*np.sin(angle)),3))
+                            hint["failed_sweep_remaining_covered"] = round(remaining, 2)
+                            hint["next_sweep_overlapping"] = round(proposed, 2)
+                            hint["similar_stalled_approach"] = ("change_approach_position" if live_risk or not historical_risk
+                                                                else "inspect_stalled_sweep")
                     continue
             if recent_attempt:
                 if self._local_stall_motion and idx == self._local_stall_motion[0]:
@@ -964,6 +1082,9 @@ class CodexEpisode:
         # diagnostic failure must never make a real simulator action disappear.
         index = len(self.actions)
         self.actions.append(action)
+        if forward or action == "STOP" or (self._recent_stalls and index - self._recent_stalls[-1][0] > 16):
+            self._stall_frames = None
+        self._pre_intrusion_depth = None
         try:
             self.evaluator.action(action, info, self.env)
             if action == "LOOK_UP":
@@ -1077,7 +1198,13 @@ class CodexEpisode:
                         and rgbd_before.get("map_consistency", {}).get("state") != "CONFLICT"
                         and self.mapper.record.get("map_consistency", {}).get("state") != "CONFLICT"):
                     anchor = (position_after.copy(), rgbd_before["body"][2],
-                              self.mapper.record["measured_path_m"], pose_before[0].copy())
+                              self.mapper.record["measured_path_m"], pose_before[0].copy(),
+                              self.mapper.record.get("base_elevation_m"))
+                after_frame = getattr(self.mapper, "frame", None)
+                if (progress is not None and self.pitch_deg == 0 and frame_before is not None and after_frame is not None
+                        and before == "obs_%06d" % frame_before.index and self.current_id == "obs_%06d" % after_frame.index
+                        and after_frame.index == frame_before.index + 1):
+                    self._stall_frames = (frame_before, after_frame, (lateral, progress))
                 if local_motion is not None:
                     self._local_stall_motion = (index, round(progress, 3), round(lateral, 3))
                 self._recent_stalls.append((index, self._heading_deg, anchor))
@@ -1089,7 +1216,21 @@ class CodexEpisode:
             else:
                 self._turn_total_deg = 0.0
                 self._turn_net_deg = 0.0
-                if progress is not None or self.spatial_mode != "active":
+                if position_after is not None and rgbd_before is not None:
+                    # A clean step across the failed route supersedes that evidence.
+                    # Moving elsewhere leaves the short-lived, local anchor intact.
+                    keep = []
+                    for stall in self._recent_stalls:
+                        anchor = stall[2]
+                        if anchor is None or index - stall[0] > 16:
+                            continue
+                        point, yaw, _, start, _ = anchor
+                        if (np.linalg.norm(point - pose_before[0]) <= self.camera.robot_radius and
+                                self._sweep_overlap(start, yaw, point, rgbd_before["body"], position_after)[0] >= .5):
+                            continue
+                        keep.append(stall)
+                    self._recent_stalls = keep
+                elif progress is not None or self.spatial_mode != "active":
                     self._recent_stalls.clear()
                 self._stalled_heading = None
                 self._stall_depth_pending = False
@@ -1220,10 +1361,13 @@ class CodexEpisode:
                             person_risk = reviewed_geometry.person_pass_risk(person_box)
                             boxed_view = self.current
                             box_view_id = self.current_id
+                        before_refresh = None
                         if not executed:
                             # Refresh after time spent in the model call. Later
                             # actions use the immediately preceding step's frame.
                             try:
+                                if person_box is None:
+                                    before_refresh = self.current.depth
                                 self._refresh_observation()
                             except (ValueError, RuntimeError, OSError) as error:
                                 raise RuntimeError("Could not refresh RGB-D before MOVE_FORWARD") from error
@@ -1248,7 +1392,8 @@ class CodexEpisode:
                             break
                         risk_view_id = self.current_id
                         edge = geometry.occluded_side()
-                        risk = self._forward_risk(geometry, geometry.forward_body_risk(), edge)
+                        risk = self._forward_risk(geometry, geometry.forward_body_risk(), edge,
+                                                  before_refresh=before_refresh)
                         prediction = (risk or {}).get("next_step_prediction")
                         if prediction == "likely_contact":
                             interruption = "FORWARD_BLOCKED"
@@ -1298,28 +1443,18 @@ class CodexEpisode:
                         # On a model-selected single step these remain advisories.
                         # Re-evaluate before every queued forward, including blind
                         # flanks where only the expanded capsule makes contact.
-                        front = self._front_depth_map() or {}
-                        advisory = front.get("margin_risk") or (
-                            front.get("step_state") == "BLOCKED" and
-                            front.get("obstacle_source") == "history" and
-                            front.get("first_contact_kind","occupancy") == "occupancy"
-                            and not front.get("step_hazard"))
+                        observed_warning = self._forward_warning(include_margin=True) or {}
+                        advisory = observed_warning.get("evidence") in ("mapped_clearance_margin", "historical_occupancy")
                         if advisory:
                             batch_risk = dict(observation_id=self.current_id,
-                                reason="safety_margin" if front.get("margin_risk") else "historical_occupancy")
+                                reason="safety_margin" if observed_warning["evidence"] == "mapped_clearance_margin" else "historical_occupancy")
                         if executed and advisory:
                             interruption = "REOBSERVE_FORWARD"
                             break
-                        if (self._recent_stalls and self._recent_stalls[-1][2] is not None
-                                and self._reviewed_stall != self._recent_stalls[-1][0]):
-                            observed_warning = self._forward_warning(include_margin=True) or {}
-                            hint = self._stall_view_hint(risk, observed_warning,
-                                                         geometry.central_forward_obstruction()["confirmed"],
-                                                         latest_only=True)
-                            if (hint or {}).get("similar_stalled_approach"):
-                                self._reviewed_stall = self._recent_stalls[-1][0]
-                                interruption = "REVIEW_STALLED_SWEEP"
-                                break
+                        hint = self._review_stalled_sweep(geometry, risk, observed_warning)
+                        if hint:
+                            interruption = "REVIEW_STALLED_SWEEP"
+                            break
                         warning = self._forward_warning(pictured_box)
                         if warning:
                             key = (len(self.actions), warning["evidence"], warning.get("sweep_region"))
@@ -1331,6 +1466,15 @@ class CodexEpisode:
                                 if region:
                                     self._reported_person_warning = person_key
                                 interruption = "REVIEW_DEPTH_WARNING"
+                                break
+                        queued = len(requested) - len(executed) - int(requested[-1] == "STOP")
+                        if executed and queued >= 2 and not (observe_after_forward or risk or warning or near_floor_hidden):
+                            approach = geometry.approach_cross_section()
+                            # Re-picture before a batch reaches the measured depth slice.
+                            if (approach and queued*self.camera.forward_step + self.camera.robot_radius
+                                    >= approach["range_m"] - self.camera.forward_step/2):
+                                opening = approach
+                                interruption = "REOBSERVE_FORWARD"
                                 break
                         tight_forward = tight_forward or observe_after_forward or bool(warning) or advisory
                     interruption, progress = self._atomic(action, ident, "codex")
@@ -1397,6 +1541,14 @@ class CodexEpisode:
                         result["opening_alignment"] = opening
                     if risk is not None:
                         result["near_body_risk"] = risk
+                        patches = risk.get("affected_regions", [])
+                        if interruption in ("FORWARD_BLOCKED", "REALIGN_FOR_CLEARANCE") and len(patches) == 1:
+                            side = patches[0]["region"].split("_")[0]
+                            if side in ("left", "right"):
+                                away = "left" if side == "right" else "right"
+                                result["motion_feedback"] = (
+                                    f"The {side} edge is tight. If the passage centre is to the {away}, "
+                                    f"turn {away} and check the returned view before advancing.")
                     if edge and interruption == "REOBSERVE_FORWARD":
                         result["occluded_side"] = edge
                     if interruption in ("LOW_FORWARD_PROGRESS", "SHORT_FORWARD_STEP", "SIDE_SLIDE"):

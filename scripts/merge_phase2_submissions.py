@@ -15,8 +15,9 @@ import zipfile
 # Allow direct invocation via python /toolkit/scripts/merge_phase2_submissions.py.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from havln_agent.submission_contract import check_rows
+from havln_agent.codex_batch import PHASE2_EPISODES, planned_splits
 
-TOTAL = 3408
+TOTAL = PHASE2_EPISODES
 ALL_IDS = [str(i) for i in range(1, TOTAL + 1)]
 
 
@@ -41,13 +42,7 @@ def _read_json(path):
         return json.load(handle)
 
 
-def read_run(directory):
-    """Read one completed Agent batch and verify its declared ID range."""
-    directory = Path(directory).expanduser().resolve()
-    if not directory.is_dir():
-        raise ValueError(f'Run directory does not exist: {directory}')
-
-    receipt = directory / 'export_metadata.json'
+def legacy_selection(directory, receipt):
     if not receipt.is_file():
         raise ValueError(f'Missing export_metadata.json: {directory}')
     metadata = _read_json(receipt)
@@ -75,6 +70,46 @@ def read_run(directory):
     expected_ids = [str(i) for i in range(start, end + 1)]
 
     filename = 'test.diagnostic.json' if metadata.get('diagnostic') else 'test.json'
+    if not isinstance(metadata.get('episodes'), dict) or (
+            metadata['episodes'].get('test') != len(expected_ids)):
+        raise ValueError(f'Export metadata episode count disagrees with results: {directory}')
+    stable_keys = ('agent', 'config', 'seed', 'source_revision',
+                   'source_manifest', 'runtime_config', 'human_annotations',
+                   'simulator', 'environment')
+    stable_settings = json.dumps(
+        {key: identity.get(key) for key in stable_keys}, sort_keys=True)
+    return expected_ids, data_hash, fingerprint, filename, stable_settings
+
+
+def read_run(directory):
+    """Read one completed Agent batch and verify its declared ID range."""
+    directory = Path(directory).expanduser().resolve()
+    if not directory.is_dir():
+        raise ValueError(f'Run directory does not exist: {directory}')
+
+    receipt = directory / 'export_metadata.json'
+    codex = not receipt.is_file() and (directory / 'batch_plan.json').is_file()
+    if codex:
+        plan = _read_json(directory / 'batch_plan.json')
+        if plan.get('architecture') != 'codex_batch_v1' or plan.get('phase') != 'phase2':
+            raise ValueError(f'Not a Phase 2 Codex batch: {directory}')
+        splits = planned_splits(plan)
+        if set(splits) != {'test'} or not isinstance(splits['test'], list):
+            raise ValueError(f'Invalid Codex test selection: {directory}')
+        expected_ids = list(map(str, splits['test']))
+        if (not expected_ids or len(set(expected_ids)) != len(expected_ids)
+                or not set(expected_ids).issubset(ALL_IDS)):
+            raise ValueError(f'Invalid Codex episode IDs: {directory}')
+        status = _read_json(directory / 'batch_status.json')
+        if (status.get('success') is not True or status.get('architecture') != 'codex_batch_v1'
+                or status.get('phase') != 'phase2' or status.get('completed_episodes') != len(expected_ids)):
+            raise ValueError(f'Codex batch is not marked complete: {directory}')
+        data_hash = plan.get('dataset_sha256', {}).get('test')
+        filename, fingerprint = 'test.diagnostic.json', None
+        stable_settings = json.dumps({k: plan.get(k) for k in (
+            'model', 'reasoning_effort', 'selection_seed', 'spatial_mode', 'max_steps')}, sort_keys=True)
+    else:
+        expected_ids, data_hash, fingerprint, filename, stable_settings = legacy_selection(directory, receipt)
     result_path = directory / filename
     if not result_path.is_file():
         raise ValueError(f'Missing assembled {filename}: {directory}')
@@ -90,25 +125,18 @@ def read_run(directory):
         check_rows(rows, expected_ids)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f'Invalid actions/ID coverage in {result_path}: {exc}') from exc
-    if not isinstance(metadata.get('episodes'), dict) or (
-            metadata['episodes'].get('test') != len(expected_ids)):
-        raise ValueError(f'Export metadata episode count disagrees with results: {directory}')
-
-    # If original traces were retained, independently cross-check the exported
-    # actions against the worker's executed-action log. A minimal copy of only
-    # metadata + assembled JSON is also a valid input.
     trace_verified = 0
     for row in rows:
         trace_dir = directory / 'traces' / ('test-' + row['episode_id'])
         episode_result = trace_dir / 'result.json'
         steps = trace_dir / 'steps.jsonl'
-        if episode_result.exists() != steps.exists():
+        if episode_result.exists() != steps.exists() or (codex and not steps.is_file()):
             raise ValueError(f'Partial retained Episode trace: {trace_dir}')
         if not episode_result.exists():
             continue
         stored = _read_json(episode_result)
         if (not isinstance(stored, dict) or
-                stored.get('fingerprint') != fingerprint or stored.get('row') != row):
+                (not codex and stored.get('fingerprint') != fingerprint) or stored.get('row') != row):
             raise ValueError(f'Exported actions differ from saved Episode result: {trace_dir}')
         try:
             executed = [json.loads(line)['action'] for line in steps.read_text().splitlines()]
@@ -118,15 +146,8 @@ def read_run(directory):
             raise ValueError(f'Exported actions differ from executed-action log: {trace_dir}')
         trace_verified += 1
 
-    # Fingerprints differ by episode range even for otherwise identical runs.
-    # Compare just the substantive inference/runtime settings for warnings.
-    stable_keys = ('agent', 'config', 'seed', 'source_revision',
-                   'source_manifest', 'runtime_config', 'human_annotations',
-                   'simulator', 'environment')
-    stable_settings = json.dumps(
-        {key: identity.get(key) for key in stable_keys}, sort_keys=True)
     return dict(directory=directory, rows=rows, data_hash=data_hash,
-                start=start, end=end, traces_verified=trace_verified,
+                start=min(map(int, expected_ids)), end=max(map(int, expected_ids)), traces_verified=trace_verified,
                 stable_settings=stable_settings)
 
 
@@ -139,7 +160,10 @@ def collect_runs(directories):
 
     runs = [read_run(path) for path in resolved]
     hashes = {run['data_hash'] for run in runs}
-    if len(hashes) != 1:
+    if None in hashes:
+        print("WARNING: dataset identity cannot be verified for older Codex batches without a saved hash.")
+        hashes.discard(None)
+    if len(hashes) > 1:
         raise ValueError('Selected runs use different Phase 2 Test datasets')
 
     rows_by_id = {}
@@ -225,7 +249,7 @@ def main(argv=None):
         if missing:
             raise ValueError(f'Cannot submit: {len(missing)} Episode IDs are missing')
         out = args.output_dir.expanduser().resolve()
-        if any(out == run['directory'] or out.is_relative_to(run['directory'])
+        if any(out == run['directory'] or run['directory'] in out.parents
                for run in runs):
             raise ValueError('--output-dir must be outside selected run directories')
         package(rows, out, args.overwrite)
