@@ -1154,6 +1154,11 @@ class CodexEpisode:
                     if drift_flank:
                         interruption = "SIDE_SLIDE"
                         self._slide_flank = dict(drift_flank, observation_id=before)
+                short_slide = (interruption in ("LOW_FORWARD_PROGRESS", "SHORT_FORWARD_STEP")
+                               and abs(lateral) >= self.camera.robot_radius / 2)
+                if rgbd_before is not None and (interruption == "SIDE_SLIDE" or short_slide):
+                    # Report both components in the frame of the attempted step.
+                    self._slide_right_m = round(lateral, 4)
                 if interruption:
                     self._view_needs_observe = True
             elif np.array_equal(before_view.rgb, observation.rgb):
@@ -1257,10 +1262,8 @@ class CodexEpisode:
         elif interruption == "SIDE_SLIDE":
             row["motion_feedback"] = "side_slide"
             row["lateral_displacement_m"] = round(abs(lateral), 4)
-            if rgbd_before is not None:
-                self._slide_right_m = round(lateral, 4)
-                if drift_flank:
-                    row["drift_flank"] = drift_flank
+            if drift_flank:
+                row["drift_flank"] = drift_flank
         if revisited and not interruption:
             interruption = "REVISITED_APPROACH"
             self._view_needs_observe = True
@@ -1527,10 +1530,16 @@ class CodexEpisode:
                             result["motion_feedback"] = (
                                 "The person is cut off in the reviewed RGB and depth memory flags this line. "
                                 "Inspect a wider line and verify its near-side clearance before advancing.")
-                    if interruption == "SIDE_SLIDE" and self._slide_right_m is not None:
+                    if (interruption in ("SHORT_FORWARD_STEP", "LOW_FORWARD_PROGRESS", "SIDE_SLIDE")
+                            and self._slide_right_m is not None):
                         result["lateral_right_m"] = self._slide_right_m
                         if self._slide_flank:
                             result["drift_flank"] = self._slide_flank
+                        if interruption != "SIDE_SLIDE":
+                            side = "right" if self._slide_right_m > 0 else "left"
+                            result["motion_feedback"] = (
+                                f"The short step deflected {side}. If RGB-D shows room toward the passage centre "
+                                f"on the {side}, reposition there before turning back across the stalled line.")
                     if interruption == "RECHECK_PERSON":
                         result["person_risk"] = {"observation_id": self.current_id, **person_risk}
                         result["motion_feedback"] = (

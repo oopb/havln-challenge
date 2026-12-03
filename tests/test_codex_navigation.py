@@ -1275,6 +1275,36 @@ class CodexEpisodeTests(unittest.TestCase):
         self.assertFalse(ep._junctions)
         self.assertIsNone(mapper.record["body"])
 
+    def test_short_step_returns_signed_rgbd_deflection_in_the_action_frame(self):
+        for dx, dz, status in ((.08, .15, "SHORT_FORWARD_STEP"), (-.06, .03, "LOW_FORWARD_PROGRESS"),
+                               (.015, .17, "SHORT_FORWARD_STEP")):
+            with self.subTest(dx=dx):
+                ep = CodexEpisode(self.env, camera(), "1", "test", 32,
+                                  Path(self.tempdir.name) / str(dx))
+                ep.spatial_mode = "active"
+                mapper = SimpleNamespace(record={}, frame=None, summary=lambda: None)
+
+                def update(rgb, depth, index, stamp):
+                    mapper.record = dict(observation_id="obs_%06d" % index, quality="RELIABLE",
+                                         moved_m=float(np.hypot(dx, dz)), body=[dx*index, dz*index, 0.],
+                                         registration=dict(reference=index-1))
+                    return mapper.record
+
+                mapper.update = update
+                ep.mapper = mapper
+                ep.observe()
+                result, rgb, depth = ep.step(["MOVE_FORWARD"] * 2, return_view=True)
+                self.assertEqual((result["status"], result["executed"]), (status, ["MOVE_FORWARD"]))
+                self.assertTrue(rgb and depth)
+                self.assertAlmostEqual(result["forward_progress_m"], dz)
+                if abs(dx) < ep.camera.robot_radius / 2:
+                    self.assertNotIn("lateral_right_m", result)
+                else:
+                    self.assertAlmostEqual(result["lateral_right_m"], dx)
+                    side = "right" if dx > 0 else "left"
+                    self.assertIn("deflected " + side, result["motion_feedback"])
+                    self.assertNotIn("drift_flank", result)  # No measured obstacle in this open view.
+
     def test_endpoint_margin_is_visible_advice_only_on_reliable_observations(self):
         ep = self.controller
         ep.spatial_mode = "active"
