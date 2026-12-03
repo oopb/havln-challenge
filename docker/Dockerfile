@@ -5,6 +5,7 @@ WORKDIR /toolkit
 RUN --mount=type=bind,source=.,target=/build-input,readonly \
     cd /build-input \
  && sha256sum -c open3d.sha256 \
+ && python -m pip install --no-cache-dir --no-deps -r requirements-runtime.txt \
  && python -m venv --system-site-packages /opt/havln-spatial \
  && /opt/havln-spatial/bin/python -m pip install --no-cache-dir \
       -r requirements-spatial.txt \

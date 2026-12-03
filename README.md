@@ -29,7 +29,7 @@ Obtain Matterport3D, HA-R2R, HAPS 2.0, human annotations and navigation meshes t
 
 Use Linux amd64, Docker and NVIDIA Container Toolkit. Run the launcher on the host with Python 3.9+ (verified with Python 3.13.12) and a Codex CLI sign-in that can access the specified model. The simulator uses **Python 3.8.20**, **CUDA 11.8**, **PyTorch 2.0.1+cu118**, **Habitat-Lab/Sim 0.1.7** and **Open3D 0.19.0 CUDA**.
 
-Run the commands from the repository root in Bash. Set the real data path and a writable results directory.
+Run the commands from the repository root in Bash. Set the real data path and a writable results directory. Get the simulator image from GHCR when registry access is available, or load the provided archive locally.
 
 ```bash
 export DATA_ROOT=/absolute/path/to/havln2
@@ -38,6 +38,9 @@ mkdir -p "$WORK_ROOT"
 
 export HAVLN_IMAGE=ghcr.io/oopb/havln-phase2:submission
 docker pull "$HAVLN_IMAGE"
+# With the distributed archive, use this in place of docker pull:
+# docker load -i /absolute/path/to/havln-phase2-image.tar.zst
+
 docker run -d --name havln-cma --gpus all --shm-size 16g \
   --mount "type=bind,src=$PWD,dst=/toolkit,readonly" \
   --mount "type=bind,src=$DATA_ROOT,dst=/data/havln2,readonly" \
