@@ -31,24 +31,24 @@ printf '%s  %s\n' \
 export HAVLN_IMAGE=ghcr.io/oopb/havln-phase2@sha256:2ed59d2a0d3e64d9a210f48795d4ed3a94c81147bbfd0a3fe67412ef516a8cfe
 docker pull "$HAVLN_IMAGE"
 
-docker run -d --name havln-cma --gpus all --shm-size 16g \
+docker run -d --name havln-phase2 --gpus all --shm-size 16g \
   --mount "type=bind,src=$PWD,dst=/toolkit,readonly" \
   --mount "type=bind,src=$DATA_ROOT,dst=/data/havln2,readonly" \
   --mount "type=bind,src=$WORK_ROOT,dst=/workspace" \
   --entrypoint sleep "$HAVLN_IMAGE" infinity
 
-docker exec havln-cma /opt/havln-spatial/bin/python -c \
+docker exec havln-phase2 /opt/havln-spatial/bin/python -c \
   'import torch, open3d as o; assert torch.cuda.is_available() and o.core.cuda.device_count() > 0; print(torch.version.cuda, o.__version__)'
 
 codex login
 codex login status
 
-phase2_common=(--phase phase2 --split test --container havln-cma \
+phase2_common=(--phase phase2 --split test --container havln-phase2 \
   --gpu-ids 0 --model gpt-6.2-sol --reasoning-effort low \
   --spatial-mode active --seed 78 --data-root /data/havln2 --no-auto-archive)
 ```
 
-容器内的 `/workspace` 对应宿主机的 `$WORK_ROOT`。如果已有名为 `havln-cma` 的容器，可换个名字，并同步修改后续命令里的容器名。
+容器内的 `/workspace` 对应宿主机的 `$WORK_ROOT`。如果已有名为 `havln-phase2` 的容器，可换个名字，并同步修改后续命令里的容器名。
 
 ## 2. 先跑两个场景
 
@@ -106,6 +106,6 @@ python scripts/merge_phase2_submissions.py \
 如果运行中断，用下面的命令接着跑，跑完再执行打包命令。
 
 ```bash
-python scripts/run_codex_batch.py --container havln-cma --retry-incomplete \
+python scripts/run_codex_batch.py --container havln-phase2 --retry-incomplete \
   --output-dir /workspace/phase2-full
 ```

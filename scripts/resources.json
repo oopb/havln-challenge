@@ -8,8 +8,7 @@
     {"target":"core","source":"github","path":"Multi-Human-Annotations/human_motion.json","sha256":"21ef40ea91110eed5a7f41b59f1601122f2f4dc73e3a3e5a97fd203c8c9ff289"},
     {"target":"core","source":"github","path":"HA-R2R-tools/collision_num_val_seen.json","sha256":"632b5a47b14d9b09e2ac095b8c58cd551c421a6a37867d90efe9e7bbe3f70dc0"},
     {"target":"core","source":"github","path":"HA-R2R-tools/collision_num_val_unseen.json","sha256":"2c9111b1090cf06ba45f6b9b6549a127f70701fe15eb76b7dec652a849d5e6c0"},
-    {"target":"cma","source":"hf","path":"HA-R2R/val_seen/val_seen.json.gz","sha256":"c10d20cb46f607c2c80c0f3f49b6e16c62caa6e8878d34a83533ec77d3f14f7c"},
-    {"target":"cma","source":"hf","path":"HA-R2R/val_unseen/val_unseen.json.gz","sha256":"0c2260a4910ff1e81bc1eee28204bd7aedbc4ac26433d7268504ada20318b014"},
-    {"target":"cma","source":"hf","path":"checkpoints/HA-VLN-CMA/ckpt.39.pth","sha256":"e70dce940c6ae16aa63c41f3b2411884448a3ccd083b06da156d297b5f4a52dc"}
+    {"target":"validation","source":"hf","path":"HA-R2R/val_seen/val_seen.json.gz","sha256":"c10d20cb46f607c2c80c0f3f49b6e16c62caa6e8878d34a83533ec77d3f14f7c"},
+    {"target":"validation","source":"hf","path":"HA-R2R/val_unseen/val_unseen.json.gz","sha256":"0c2260a4910ff1e81bc1eee28204bd7aedbc4ac26433d7268504ada20318b014"}
   ]
 }

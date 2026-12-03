@@ -17,7 +17,7 @@ import urllib.request
 
 from jsonschema import Draft7Validator, ValidationError
 
-from scripts.export_cma_submission import atomic_json
+from .submission_contract import atomic_json
 
 PROMPT_VERSION = 'havln-v28-grounded-navigation-feedback'
 ROLES = ('navigation_agent', 'visual_perception', 'local_control')

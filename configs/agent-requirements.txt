@@ -1,2 +1,2 @@
-# numpy/Pillow/PyYAML already come from the released CMA runtime.
+# numpy/Pillow/PyYAML already come from the released simulator image.
 jsonschema>=4.17,<5

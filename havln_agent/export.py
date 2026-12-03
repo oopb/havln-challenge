@@ -535,14 +535,7 @@ def export(args, config):
         previous = json.loads((output / 'export_metadata.json').read_text())
         if previous.get('identity', {}).get('agent') != PROMPT_VERSION:
             raise ValueError('Output belongs to another pipeline; choose a fresh Agent directory')
-    # HA-VLN human-aware environment extensions are distinct from the CMA
-    # checkpoint. The legacy source checkout is optional, never pinned to a
-    # CMA installer marker, and only supplements missing image runtime code.
     source = args.source_root.resolve() if args.source_root is not None else None
-    if source is None:
-        legacy = Path('/workspace/cma-deps/HA-VLN')
-        if (legacy / 'agent/VLN-CE/vlnce_baselines').is_dir():
-            source = legacy
     get_config, env_class = runtime_imports(source)
     jobs, expected, datasets = build_jobs(data, args.splits, args.manifest,
                                           args.episode_limit, args.phase,
@@ -721,8 +714,7 @@ def main():
                              'hybrid delegates simple motion to the local model')
     parser.add_argument('--data-root', type=Path, default=Path('/data/havln2'))
     parser.add_argument('--source-root', type=Path, default=None,
-                        help='Optional HA-VLN simulator environment source checkout '
-                             '(not CMA weights; installed image packages are preferred)')
+                        help='Optional HA-VLN simulator environment source checkout')
     parser.add_argument('--runtime-config', type=Path, default=Path('/app/config/challenge_submission.yaml'))
     parser.add_argument('--manifest', type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument('--output-dir', type=Path)

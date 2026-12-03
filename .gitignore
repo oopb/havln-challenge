@@ -1,22 +1,18 @@
 __pycache__/
 *.py[cod]
 *.pth
-/cma-deps/
-/cma-submission/
-/cma-smoke*/
 /agent-runs/
 *.env
 .env
-/docs
 /downloads
+/docs/
+/tests/
 /HA-R2R
 /HA-R2R-tools
 /HAPS2_0
 /scene_datasets
 /recompute_navmesh
 /Multi-Human-Annotations
-/tests/*
-!/tests/test_rgbd_map.py
 /download_mp.py
 /codex-runs/
 

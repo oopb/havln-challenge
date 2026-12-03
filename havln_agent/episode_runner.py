@@ -14,7 +14,7 @@ from .runtime import AgentRuntime
 from .replay_capture import ReplayRecorder
 from .simulator_evaluation import SimulatorMetricCapture
 from .scheduler import request, run
-from scripts.export_cma_submission import atomic_json, check_rows
+from .submission_contract import atomic_json, check_rows
 
 
 def canonical_step_frame_refs(directory, feedback):

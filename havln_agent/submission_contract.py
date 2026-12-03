@@ -1,8 +1,4 @@
-"""Submission format helpers shared by the API Agent and its Phase 2 merger.
-
-These contract checks are independent of the released CMA checkpoint, source
-bootstrap and Habitat runtime. Keep the public six-action vocabulary unchanged.
-"""
+"""Submission format helpers shared by navigation and export tools."""
 import hashlib
 import json
 import os

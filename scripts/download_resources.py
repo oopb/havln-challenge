@@ -111,9 +111,9 @@ def google_archive(root, name, file_id):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--destination', type=Path, required=True)
-    parser.add_argument('--target', choices=['core', 'cma', 'all'], default='core')
+    parser.add_argument('--target', choices=['core', 'validation', 'all'], default='core')
     parser.add_argument('--source', choices=['hf', 'gdrive'], default='hf',
-                        help='gdrive substitutes dataset archives only; CMA checkpoint remains on HF')
+                        help='Use Google Drive for dataset archives and pinned HTTPS sources for annotations')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
     root = args.destination.resolve()

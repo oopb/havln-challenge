@@ -1,4 +1,4 @@
-"""Use the released image's environment, without importing the CMA policy."""
+"""Load the released simulator environment and configure its sensors."""
 import numpy as np
 
 from .perception import Camera
@@ -53,8 +53,7 @@ def runtime_imports(source=None):
     import vlnce_baselines
     import vlnce_baselines.common
     if source is not None:
-        # Some images need additional HA-VLN environment code. It is NOT the
-        # CMA policy/checkpoint, and no installer .release.json is required.
+        # An explicit source checkout can supply environment modules missing in the image.
         extension = source / 'agent/VLN-CE/vlnce_baselines'
         if extension.is_dir():
             for package, path in ((vlnce_baselines, extension),

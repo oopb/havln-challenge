@@ -12,7 +12,7 @@ import numpy as np
 from havln_agent.observation import ObservationAudit, frame_info
 from havln_agent.perception import Camera, Observation, Geometry
 from havln_agent.waypoint import generate_waypoints
-from scripts.export_cma_submission import ACTIONS, atomic_json
+from havln_agent.submission_contract import ACTIONS, atomic_json
 
 
 def inspect_run(root, episode):

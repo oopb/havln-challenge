@@ -1,6 +1,6 @@
 """Launch one fresh Codex CLI session against one fresh Habitat MCP episode.
 
-Host-side script; requires codex, Docker access and the existing havln-cma
+Host-side script; requires codex, Docker access and the existing havln-phase2
 container. It does not change the cloud/hybrid API agent configuration.
 """
 import argparse
@@ -399,7 +399,7 @@ def main():
     parser.add_argument("--reasoning-effort", default="medium",
                         choices=("low", "medium", "high", "xhigh"))
     parser.add_argument("--spatial-mode", choices=("off","baseline","passive","active"), default="off")
-    parser.add_argument("--container", default="havln-cma")
+    parser.add_argument("--container", default="havln-phase2")
     parser.add_argument("--data-root", default="/data/havln2",
                         help="Container-side HA-VLN dataset root")
     parser.add_argument("--docker-bin", default="docker")
