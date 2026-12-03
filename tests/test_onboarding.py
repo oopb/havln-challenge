@@ -143,13 +143,15 @@ class OnboardingTests(unittest.TestCase):
 
     def test_readme_has_no_manual_trainer_patch_and_keeps_named_container(self):
         readme = (ROOT / 'README.md').read_text()
-        quickstart = readme.split('## 🚀 Getting Started', 1)[1].split('## 🐳', 1)[0]
+        quickstart = readme.split('## 1.', 1)[1].split('## Docker', 1)[0]
         self.assertNotIn('base_il_trainer.py', quickstart)
         self.assertIn('--name havln-cma', quickstart)
         self.assertNotIn('--rm', quickstart)
         self.assertIn('--episode-limit 2', quickstart)
-        self.assertIn('not a submission ZIP', quickstart)
-        self.assertIn('havln-validate', quickstart)
+        self.assertIn('--preflight', quickstart)
+        self.assertIn('--random-episodes --episode-limit 100', quickstart)
+        self.assertIn('--episode-limit 3408', quickstart)
+        self.assertIn('merge_phase2_submissions.py', quickstart)
 
 
 if __name__ == '__main__':
