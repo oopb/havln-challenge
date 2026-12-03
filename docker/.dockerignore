@@ -1,0 +1,5 @@
+**
+!Dockerfile
+!requirements-spatial.txt
+!open3d.sha256
+!open3d-0.19.0-cp38-cp38-manylinux_2_31_x86_64.whl

@@ -19,3 +19,5 @@ __pycache__/
 !/tests/test_rgbd_map.py
 /download_mp.py
 /codex-runs/
+
+/docker/*.whl
